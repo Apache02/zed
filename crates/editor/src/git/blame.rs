@@ -71,6 +71,7 @@ struct GitBlameBuffer {
     buffer_edits: text::Subscription<usize>,
     commit_details: HashMap<Oid, ParsedCommitMessage>,
     commit_tag_names: HashMap<Oid, Vec<SharedString>>,
+    commit_gradient_positions: HashMap<Oid, f32>,
 }
 
 /// Determines where the blame data comes from and whether it is kept up to date.
@@ -125,6 +126,7 @@ pub trait BlameRenderer {
         _: BlameEntry,
         _: Option<ParsedCommitMessage>,
         _: Vec<SharedString>,
+        _: Option<f32>,
         _: Entity<Repository>,
         _: WeakEntity<Workspace>,
         _: Entity<Editor>,
@@ -186,6 +188,7 @@ impl BlameRenderer for () {
         _: BlameEntry,
         _: Option<ParsedCommitMessage>,
         _: Vec<SharedString>,
+        _: Option<f32>,
         _: Entity<Repository>,
         _: WeakEntity<Workspace>,
         _: Entity<Editor>,
@@ -334,6 +337,7 @@ impl GitBlame {
                 remote_url.as_deref(),
                 &provider_registry,
             );
+            let commit_gradient_positions = commit_gradient_positions(&blame.entries);
             let entries = build_blame_entry_sum_tree(blame.entries, snapshot.max_point().row);
             buffers.insert(
                 snapshot.remote_id(),
@@ -343,6 +347,7 @@ impl GitBlame {
                     buffer_edits,
                     commit_details,
                     commit_tag_names,
+                    commit_gradient_positions,
                 },
             );
         }
@@ -403,6 +408,14 @@ impl GitBlame {
             .commit_details
             .get(&entry.sha)
             .cloned()
+    }
+
+    pub fn gradient_position_for_entry(&self, buffer: BufferId, entry: &BlameEntry) -> Option<f32> {
+        self.buffers
+            .get(&buffer)?
+            .commit_gradient_positions
+            .get(&entry.sha)
+            .copied()
     }
 
     pub fn tag_names_for_entry(&self, buffer: BufferId, entry: &BlameEntry) -> Vec<SharedString> {
@@ -693,6 +706,8 @@ impl GitBlame {
                                         messages,
                                         tag_names,
                                     })) => {
+                                        let commit_gradient_positions =
+                                            commit_gradient_positions(&entries);
                                         let entries = build_blame_entry_sum_tree(
                                             entries,
                                             snapshot.max_point().row,
@@ -711,6 +726,7 @@ impl GitBlame {
                                             Some(entries),
                                             commit_details,
                                             commit_tag_names,
+                                            commit_gradient_positions,
                                         ));
                                     }
                                     Ok(None) => res.push((
@@ -718,6 +734,7 @@ impl GitBlame {
                                         snapshot,
                                         buffer_edits,
                                         None,
+                                        Default::default(),
                                         Default::default(),
                                         Default::default(),
                                     )),
@@ -734,8 +751,15 @@ impl GitBlame {
 
             this.update(cx, |this, cx| {
                 this.buffers.clear();
-                for (id, snapshot, buffer_edits, entries, commit_details, commit_tag_names) in
-                    all_results
+                for (
+                    id,
+                    snapshot,
+                    buffer_edits,
+                    entries,
+                    commit_details,
+                    commit_tag_names,
+                    commit_gradient_positions,
+                ) in all_results
                 {
                     let Some(entries) = entries else {
                         continue;
@@ -748,6 +772,7 @@ impl GitBlame {
                             entries,
                             commit_details,
                             commit_tag_names,
+                            commit_gradient_positions,
                         },
                     );
                 }
@@ -828,6 +853,30 @@ fn parse_commit_details(
         })
         .collect();
     (commit_details, commit_tag_names)
+}
+
+/// Spreads the commits evenly over `0.0..=1.0` by date, newest first, rather
+/// than by absolute age, so that commits a few days apart still get clearly
+/// different colors.
+fn commit_gradient_positions(entries: &[BlameEntry]) -> HashMap<Oid, f32> {
+    let mut commits = entries
+        .iter()
+        .filter_map(|entry| Some((entry.sha, entry.author_time?)))
+        .unique_by(|(sha, _)| *sha)
+        .collect::<Vec<_>>();
+    // Ties are broken by SHA so colors don't depend on the order of entries.
+    commits.sort_by(|(left_sha, left_time), (right_sha, right_time)| {
+        right_time
+            .cmp(left_time)
+            .then_with(|| left_sha.as_bytes().cmp(right_sha.as_bytes()))
+    });
+
+    let last_index = commits.len().saturating_sub(1).max(1) as f32;
+    commits
+        .into_iter()
+        .enumerate()
+        .map(|(index, (sha, _))| (sha, index as f32 / last_index))
+        .collect()
 }
 
 fn build_blame_entry_sum_tree(entries: Vec<BlameEntry>, max_row: u32) -> SumTree<GitBlameEntry> {
@@ -1616,6 +1665,70 @@ mod tests {
             filename: String::new(),
             boundary: false,
         }
+    }
+
+    fn timed_blame_entry(sha: &str, range: Range<u32>, author_time: Option<i64>) -> BlameEntry {
+        BlameEntry {
+            author_time,
+            ..blame_entry(sha, range)
+        }
+    }
+
+    fn oid(sha: &str) -> Oid {
+        sha.parse().unwrap()
+    }
+
+    #[test]
+    fn test_commit_gradient_positions_spread_evenly() {
+        let positions = commit_gradient_positions(&[
+            timed_blame_entry("1b1b1b", 0..1, Some(300)),
+            timed_blame_entry("2c2c2c", 1..2, Some(100)),
+            timed_blame_entry("3d3d3d", 2..3, Some(200)),
+        ]);
+
+        assert_eq!(positions.len(), 3);
+        assert_eq!(positions[&oid("1b1b1b")], 0.0);
+        assert_eq!(positions[&oid("3d3d3d")], 0.5);
+        assert_eq!(positions[&oid("2c2c2c")], 1.0);
+    }
+
+    #[test]
+    fn test_commit_gradient_positions_single_commit() {
+        let positions = commit_gradient_positions(&[
+            timed_blame_entry("1b1b1b", 0..1, Some(100)),
+            timed_blame_entry("1b1b1b", 3..4, Some(100)),
+        ]);
+
+        assert_eq!(positions.len(), 1);
+        assert_eq!(positions[&oid("1b1b1b")], 0.0);
+    }
+
+    #[test]
+    fn test_commit_gradient_positions_skips_uncommitted() {
+        let positions = commit_gradient_positions(&[
+            timed_blame_entry("0000000000000000000000000000000000000000", 0..1, None),
+            timed_blame_entry("1b1b1b", 1..2, Some(10)),
+            timed_blame_entry("2c2c2c", 2..3, Some(20)),
+        ]);
+
+        assert_eq!(positions.len(), 2);
+        assert!(!positions.contains_key(&oid("0000000000000000000000000000000000000000")));
+        assert_eq!(positions[&oid("2c2c2c")], 0.0);
+        assert_eq!(positions[&oid("1b1b1b")], 1.0);
+    }
+
+    #[test]
+    fn test_commit_gradient_positions_same_time_is_deterministic() {
+        let first = timed_blame_entry("1b1b1b", 0..1, Some(100));
+        let second = timed_blame_entry("2c2c2c", 1..2, Some(100));
+
+        let positions = commit_gradient_positions(&[first.clone(), second.clone()]);
+        let reversed = commit_gradient_positions(&[second, first]);
+
+        assert_eq!(positions, reversed);
+        let mut values = positions.values().copied().collect::<Vec<_>>();
+        values.sort_by(f32::total_cmp);
+        assert_eq!(values, vec![0.0, 1.0]);
     }
 
     #[gpui::test]

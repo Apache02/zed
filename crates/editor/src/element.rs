@@ -7470,12 +7470,14 @@ fn render_blame_entry(
     let blame = blame.read(cx);
     let details = blame.details_for_entry(buffer, &blame_entry);
     let tag_names = blame.tag_names_for_entry(buffer, &blame_entry);
+    let gradient_position = blame.gradient_position_for_entry(buffer, &blame_entry);
     let repository = blame.repository(cx, buffer)?;
     renderer.render_blame_entry(
         &style.text,
         blame_entry,
         details,
         tag_names,
+        gradient_position,
         repository,
         workspace.downgrade(),
         editor,
@@ -12739,6 +12741,7 @@ mod tests {
                 _: BlameEntry,
                 _: Option<ParsedCommitMessage>,
                 _: Vec<SharedString>,
+                _: Option<f32>,
                 _: Entity<project::git_store::Repository>,
                 _: WeakEntity<Workspace>,
                 _: Entity<Editor>,

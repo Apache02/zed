@@ -16,8 +16,8 @@ use git::{
     repository::{CommitSummary, RepoPath},
 };
 use gpui::{
-    ClipboardItem, Entity, Hsla, MouseButton, Pixels, Rems, ScrollHandle, Subscription, TextStyle,
-    TextStyleRefinement, UnderlineStyle, WeakEntity, prelude::*,
+    ClipboardItem, Entity, Hsla, MouseButton, Pixels, Rems, Rgba, ScrollHandle, Subscription,
+    TextStyle, TextStyleRefinement, UnderlineStyle, WeakEntity, prelude::*,
 };
 use markdown::{Markdown, MarkdownElement};
 use project::{
@@ -179,6 +179,7 @@ impl BlameRenderer for GitBlameRenderer {
         blame_entry: BlameEntry,
         details: Option<ParsedCommitMessage>,
         tag_names: Vec<SharedString>,
+        gradient_position: Option<f32>,
         repository: Entity<Repository>,
         workspace: WeakEntity<Workspace>,
         editor: Entity<Editor>,
@@ -195,7 +196,8 @@ impl BlameRenderer for GitBlameRenderer {
         let short_commit_id = blame_entry.sha.display_short();
         let author_name = blame_entry.author.as_deref().unwrap_or("<no name>");
         let name = util::truncate_and_trailoff(author_name, GIT_BLAME_MAX_AUTHOR_CHARS_DISPLAYED);
-        let age_background = blame_entry_age_background(&blame_entry, sha_color, cx);
+        let age_background =
+            blame_entry_age_background(&blame_entry, sha_color, gradient_position, cx);
 
         let avatar = if ProjectSettings::get_global(cx).git.blame.show_avatar {
             let author_email = blame_entry.author_mail.as_ref().map(|email| {
@@ -577,10 +579,24 @@ impl BlameRenderer for GitBlameRenderer {
     }
 }
 
-fn blame_entry_age_background(blame_entry: &BlameEntry, sha_color: Hsla, cx: &App) -> Option<Hsla> {
+const GRADIENT_BACKGROUND_OPACITY: f32 = 0.2;
+
+fn blame_entry_age_background(
+    blame_entry: &BlameEntry,
+    sha_color: Hsla,
+    gradient_position: Option<f32>,
+    cx: &App,
+) -> Option<Hsla> {
     let age_coloring = ProjectSettings::get_global(cx).git.blame.age_coloring;
     if age_coloring == BlameAgeColoring::None {
         return None;
+    }
+    if age_coloring == BlameAgeColoring::Gradient {
+        let status = cx.theme().status();
+        return gradient_position.map(|position| {
+            gradient_color(position, status.success, status.warning, status.error)
+                .opacity(GRADIENT_BACKGROUND_OPACITY)
+        });
     }
 
     let author_time = blame_entry.author_time?;
@@ -593,7 +609,28 @@ fn blame_entry_age_background(blame_entry: &BlameEntry, sha_color: Hsla, cx: &Ap
         BlameAgeColoring::None => None,
         BlameAgeColoring::Commit => Some(sha_color.opacity(alpha)),
         BlameAgeColoring::Heatmap => Some(cx.theme().status().info.opacity(alpha)),
+        BlameAgeColoring::Gradient => None,
     }
+}
+
+/// Interpolates in RGB rather than by hue, so that the path between two theme
+/// colors never sweeps through unrelated hues around the color wheel.
+fn gradient_color(position: f32, success: Hsla, warning: Hsla, error: Hsla) -> Hsla {
+    let position = position.clamp(0., 1.);
+    let (from, to, local_position) = if position <= 0.5 {
+        (success, warning, position * 2.)
+    } else {
+        (warning, error, (position - 0.5) * 2.)
+    };
+    let from = Rgba::from(from);
+    let to = Rgba::from(to);
+    let mix = |from: f32, to: f32| from + (to - from) * local_position;
+    Hsla::from(Rgba {
+        r: mix(from.r, to.r),
+        g: mix(from.g, to.g),
+        b: mix(from.b, to.b),
+        a: mix(from.a, to.a),
+    })
 }
 
 fn blame_age_background_alpha(age_alpha: f32) -> f32 {
@@ -838,7 +875,50 @@ fn existing_blame_editor(
 
 #[cfg(test)]
 mod tests {
-    use super::blame_age_alpha;
+    use super::{blame_age_alpha, gradient_color};
+    use gpui::{Hsla, Rgba, hsla};
+
+    fn assert_rgb_close(actual: Hsla, expected: Hsla) {
+        let actual = Rgba::from(actual);
+        let expected = Rgba::from(expected);
+        for (actual_channel, expected_channel) in [
+            (actual.r, expected.r),
+            (actual.g, expected.g),
+            (actual.b, expected.b),
+        ] {
+            assert!(
+                (actual_channel - expected_channel).abs() < 0.01,
+                "expected {expected:?}, got {actual:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn gradient_color_hits_theme_stops() {
+        let success = hsla(120. / 360., 0.6, 0.4, 1.);
+        let warning = hsla(50. / 360., 0.8, 0.5, 1.);
+        let error = hsla(0., 0.7, 0.5, 1.);
+
+        assert_rgb_close(gradient_color(0.0, success, warning, error), success);
+        assert_rgb_close(gradient_color(0.5, success, warning, error), warning);
+        assert_rgb_close(gradient_color(1.0, success, warning, error), error);
+
+        let quarter = Rgba::from(gradient_color(0.25, success, warning, error));
+        let success_rgb = Rgba::from(success);
+        let warning_rgb = Rgba::from(warning);
+        for (channel, from, to) in [
+            (quarter.r, success_rgb.r, warning_rgb.r),
+            (quarter.g, success_rgb.g, warning_rgb.g),
+            (quarter.b, success_rgb.b, warning_rgb.b),
+        ] {
+            if (from - to).abs() > 0.01 {
+                assert!(
+                    channel > from.min(to) && channel < from.max(to),
+                    "{channel} is not strictly between {from} and {to}"
+                );
+            }
+        }
+    }
 
     #[test]
     fn blame_age_alpha_decreases_with_age() {

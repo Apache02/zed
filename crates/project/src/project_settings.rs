@@ -576,6 +576,7 @@ pub enum BlameAgeColoring {
     None,
     Commit,
     Heatmap,
+    Gradient,
 }
 
 impl From<settings::BlameAgeColoring> for BlameAgeColoring {
@@ -584,6 +585,7 @@ impl From<settings::BlameAgeColoring> for BlameAgeColoring {
             settings::BlameAgeColoring::None => BlameAgeColoring::None,
             settings::BlameAgeColoring::Commit => BlameAgeColoring::Commit,
             settings::BlameAgeColoring::Heatmap => BlameAgeColoring::Heatmap,
+            settings::BlameAgeColoring::Gradient => BlameAgeColoring::Gradient,
         }
     }
 }
