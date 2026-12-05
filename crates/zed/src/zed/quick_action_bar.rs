@@ -20,8 +20,8 @@ use project::{
     project_settings::{DiagnosticSeverity, ProjectSettings},
 };
 use search::{BufferSearchBar, buffer_search};
-use svg_preview::svg_file_view::{SvgFileView, SvgViewMode};
 use settings::{GitDiffBaseSetting, Settings, SettingsStore, update_settings_file};
+use svg_preview::svg_file_view::{SvgFileView, SvgViewMode};
 use ui::{
     ButtonStyle, ContextMenu, ContextMenuEntry, DocumentationSide, IconButton, IconName, IconSize,
     PopoverMenu, PopoverMenuHandle, Tooltip, prelude::*,

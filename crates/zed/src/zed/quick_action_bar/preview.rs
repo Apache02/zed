@@ -144,7 +144,11 @@ fn render_svg_view_mode_switcher(svg_file_view: Entity<SvgFileView>, cx: &App) -
     const MODES: [(SvgViewMode, &str, &dyn gpui::Action); 3] = [
         (SvgViewMode::Text, "Text", &svg_preview::ShowText),
         (SvgViewMode::Split, "Split", &svg_preview::ShowSplit),
-        (SvgViewMode::Rendered, "Rendered", &svg_preview::ShowRendered),
+        (
+            SvgViewMode::Rendered,
+            "Rendered",
+            &svg_preview::ShowRendered,
+        ),
     ];
     let current_mode = svg_file_view.read(cx).mode();
     let selected_index = MODES

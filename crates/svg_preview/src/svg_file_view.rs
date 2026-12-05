@@ -93,8 +93,9 @@ impl SvgFileView {
     ) -> Self {
         let image = cx.new(|cx| SvgImage::new(Some(buffer.clone()), window, cx));
         let editor = cx.new(|cx| Editor::for_buffer(buffer.clone(), Some(project), window, cx));
-        let editor_subscription =
-            cx.subscribe(&editor, |_, _, event: &EditorEvent, cx| cx.emit(event.clone()));
+        let editor_subscription = cx.subscribe(&editor, |_, _, event: &EditorEvent, cx| {
+            cx.emit(event.clone())
+        });
         Self {
             buffer,
             editor,
@@ -202,9 +203,9 @@ impl SerializableItem for SvgFileView {
         let workspace_id = workspace.database_id()?;
         let svg_path = project::File::from_dyn(self.buffer.read(cx).file())?.abs_path(cx);
         let db = persistence::SvgFileViewDb::global(cx);
-        Some(cx.background_spawn(async move {
-            db.save_svg_path(item_id, workspace_id, svg_path).await
-        }))
+        Some(cx.background_spawn(
+            async move { db.save_svg_path(item_id, workspace_id, svg_path).await },
+        ))
     }
 
     fn should_serialize(&self, _event: &Self::Event) -> bool {
@@ -486,8 +487,9 @@ impl Item for SvgFileView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.editor
-            .update(cx, |editor, cx| editor.added_to_workspace(workspace, window, cx));
+        self.editor.update(cx, |editor, cx| {
+            editor.added_to_workspace(workspace, window, cx)
+        });
     }
 
     fn pixel_position_of_cursor(&self, cx: &App) -> Option<Point<Pixels>> {

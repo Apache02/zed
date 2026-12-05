@@ -26,7 +26,11 @@ pub struct SvgImage {
 }
 
 impl SvgImage {
-    pub fn new(buffer: Option<Entity<Buffer>>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(
+        buffer: Option<Entity<Buffer>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let mut this = Self {
             buffer: None,
             current_svg: None,
@@ -207,9 +211,8 @@ impl SvgPreviewView {
                             return;
                         };
                         if this.buffer(cx) != Some(&buffer) {
-                            this.image.update(cx, |image, cx| {
-                                image.set_buffer(Some(buffer), window, cx)
-                            });
+                            this.image
+                                .update(cx, |image, cx| image.set_buffer(Some(buffer), window, cx));
                             cx.notify();
                         }
                     } else {
@@ -449,8 +452,7 @@ mod tests {
         buffer: Entity<Buffer>,
         cx: &mut TestAppContext,
     ) -> (Entity<SvgImage>, &mut VisualTestContext) {
-        let (image, cx) =
-            cx.add_window_view(|window, cx| SvgImage::new(Some(buffer), window, cx));
+        let (image, cx) = cx.add_window_view(|window, cx| SvgImage::new(Some(buffer), window, cx));
         cx.run_until_parked();
         (image, cx)
     }
@@ -494,9 +496,8 @@ mod tests {
         fs.insert_tree(path!("/project"), json!({ "a.svg": SVG }))
             .await;
         let project = Project::test(fs.clone(), [path!("/project").as_ref()], cx).await;
-        let worktree_id = cx.update(|cx| {
-            project.read(cx).worktrees(cx).next().unwrap().read(cx).id()
-        });
+        let worktree_id =
+            cx.update(|cx| project.read(cx).worktrees(cx).next().unwrap().read(cx).id());
         let buffer = project
             .update(cx, |project, cx| {
                 project.open_buffer(
@@ -512,7 +513,10 @@ mod tests {
         let (image, cx) = image_view(buffer, cx);
         let before = cx.read(|cx| match image.read(cx).current() {
             Some(Ok(image)) => Arc::clone(image),
-            other => panic!("expected a rendered image, got {:?}", other.map(|r| r.is_ok())),
+            other => panic!(
+                "expected a rendered image, got {:?}",
+                other.map(|r| r.is_ok())
+            ),
         });
 
         fs.insert_file(path!("/project/a.svg"), OTHER_SVG.as_bytes().to_vec())
@@ -521,7 +525,10 @@ mod tests {
 
         cx.read(|cx| match image.read(cx).current() {
             Some(Ok(after)) => assert!(!Arc::ptr_eq(&before, after)),
-            other => panic!("expected a rendered image, got {:?}", other.map(|r| r.is_ok())),
+            other => panic!(
+                "expected a rendered image, got {:?}",
+                other.map(|r| r.is_ok())
+            ),
         });
     }
 }
