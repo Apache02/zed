@@ -1,22 +1,25 @@
 use std::any::{Any, TypeId};
 use std::sync::Arc;
 
-use anyhow::Result;
+use anyhow::{Context as _, Result};
 use editor::{Editor, EditorEvent};
 use gpui::{
     AnyElement, AnyEntity, App, AppContext as _, Context, Entity, EntityId, EventEmitter,
     FocusHandle, Focusable, Font, Global, IntoElement, ParentElement, Pixels, Point, Render,
-    SharedString, Styled, Subscription, Task, Window, div,
+    SharedString, Styled, Subscription, Task, WeakEntity, Window, div,
 };
-use language::{Buffer, HighlightedText};
+use language::{Buffer, HighlightedText, LocalFile as _};
 use multi_buffer::MultiBuffer;
 use project::{Project, ProjectEntryId, ProjectPath};
 use ui::prelude::*;
 use workspace::item::{
-    Item, ItemBufferKind, ItemEvent, ProjectItem, SaveOptions, TabContentParams,
+    Item, ItemBufferKind, ItemEvent, ProjectItem, SaveOptions, SerializableItem, TabContentParams,
 };
 use workspace::searchable::SearchableItemHandle;
-use workspace::{ItemNavHistory, Pane, ToolbarItemLocation, Workspace};
+use workspace::{
+    ItemId, ItemNavHistory, Pane, ToolbarItemLocation, Workspace, WorkspaceId,
+    delete_unloaded_items,
+};
 
 use crate::svg_preview_view::{SvgImage, SvgPreviewView};
 use crate::{OpenPreview, OpenPreviewToTheSide, ShowRendered, ShowSplit, ShowText};
@@ -73,6 +76,7 @@ impl Global for LastSvgViewMode {}
 
 /// A tab for an SVG file that shows its source, its rendering, or both.
 pub struct SvgFileView {
+    buffer: Entity<Buffer>,
     editor: Entity<Editor>,
     image: Entity<SvgImage>,
     image_focus_handle: FocusHandle,
@@ -81,6 +85,29 @@ pub struct SvgFileView {
 }
 
 impl SvgFileView {
+    fn new(
+        project: Entity<Project>,
+        buffer: Entity<Buffer>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let image = cx.new(|cx| SvgImage::new(Some(buffer.clone()), window, cx));
+        let editor = cx.new(|cx| Editor::for_buffer(buffer.clone(), Some(project), window, cx));
+        let editor_subscription =
+            cx.subscribe(&editor, |_, _, event: &EditorEvent, cx| cx.emit(event.clone()));
+        Self {
+            buffer,
+            editor,
+            image,
+            image_focus_handle: cx.focus_handle(),
+            mode: cx
+                .try_global::<LastSvgViewMode>()
+                .map(|last| last.0)
+                .unwrap_or_default(),
+            _subscriptions: vec![editor_subscription],
+        }
+    }
+
     pub fn editor(&self) -> &Entity<Editor> {
         &self.editor
     }
@@ -116,19 +143,124 @@ impl ProjectItem for SvgFileView {
         cx: &mut Context<Self>,
     ) -> Self {
         let buffer = item.read(cx).buffer.clone();
-        let image = cx.new(|cx| SvgImage::new(Some(buffer.clone()), window, cx));
-        let editor = cx.new(|cx| Editor::for_buffer(buffer, Some(project), window, cx));
-        let editor_subscription =
-            cx.subscribe(&editor, |_, _, event: &EditorEvent, cx| cx.emit(event.clone()));
-        Self {
-            editor,
-            image,
-            image_focus_handle: cx.focus_handle(),
-            mode: cx
-                .try_global::<LastSvgViewMode>()
-                .map(|last| last.0)
-                .unwrap_or_default(),
-            _subscriptions: vec![editor_subscription],
+        Self::new(project, buffer, window, cx)
+    }
+}
+
+impl SerializableItem for SvgFileView {
+    fn serialized_item_kind() -> &'static str {
+        "SvgFileView"
+    }
+
+    fn deserialize(
+        project: Entity<Project>,
+        _workspace: WeakEntity<Workspace>,
+        workspace_id: WorkspaceId,
+        item_id: ItemId,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Task<Result<Entity<Self>>> {
+        let db = persistence::SvgFileViewDb::global(cx);
+        window.spawn(cx, async move |cx| {
+            let svg_path = db
+                .get_svg_path(item_id, workspace_id)?
+                .context("No SVG path found")?;
+            let (worktree, relative_path) = project
+                .update(cx, |project, cx| {
+                    project.find_or_create_worktree(svg_path, false, cx)
+                })
+                .await
+                .context("Path not found")?;
+            let project_path = ProjectPath {
+                worktree_id: worktree.read_with(cx, |worktree, _| worktree.id()),
+                path: relative_path,
+            };
+            let buffer = project
+                .update(cx, |project, cx| project.open_buffer(project_path, cx))
+                .await?;
+            cx.update(|window, cx| cx.new(|cx| Self::new(project, buffer, window, cx)))
+        })
+    }
+
+    fn cleanup(
+        workspace_id: WorkspaceId,
+        alive_items: Vec<ItemId>,
+        _window: &mut Window,
+        cx: &mut App,
+    ) -> Task<Result<()>> {
+        let db = persistence::SvgFileViewDb::global(cx);
+        delete_unloaded_items(alive_items, workspace_id, "svg_file_views", &db, cx)
+    }
+
+    fn serialize(
+        &mut self,
+        workspace: &mut Workspace,
+        item_id: ItemId,
+        _closing: bool,
+        cx: &mut Context<Self>,
+    ) -> Option<Task<Result<()>>> {
+        let workspace_id = workspace.database_id()?;
+        let svg_path = project::File::from_dyn(self.buffer.read(cx).file())?.abs_path(cx);
+        let db = persistence::SvgFileViewDb::global(cx);
+        Some(cx.background_spawn(async move {
+            db.save_svg_path(item_id, workspace_id, svg_path).await
+        }))
+    }
+
+    fn should_serialize(&self, _event: &Self::Event) -> bool {
+        false
+    }
+}
+
+mod persistence {
+    use std::path::PathBuf;
+
+    use db::{
+        query,
+        sqlez::{domain::Domain, thread_safe_connection::ThreadSafeConnection},
+        sqlez_macros::sql,
+    };
+    use workspace::{ItemId, WorkspaceDb, WorkspaceId};
+
+    pub struct SvgFileViewDb(ThreadSafeConnection);
+
+    impl Domain for SvgFileViewDb {
+        const NAME: &str = stringify!(SvgFileViewDb);
+
+        const MIGRATIONS: &[&str] = &[sql!(
+            CREATE TABLE svg_file_views (
+                workspace_id INTEGER,
+                item_id INTEGER UNIQUE,
+
+                svg_path BLOB,
+
+                PRIMARY KEY(workspace_id, item_id),
+                FOREIGN KEY(workspace_id) REFERENCES workspaces(workspace_id)
+                ON DELETE CASCADE
+            ) STRICT;
+        )];
+    }
+
+    db::static_connection!(SvgFileViewDb, [WorkspaceDb]);
+
+    impl SvgFileViewDb {
+        query! {
+            pub async fn save_svg_path(
+                item_id: ItemId,
+                workspace_id: WorkspaceId,
+                svg_path: PathBuf
+            ) -> Result<()> {
+                INSERT OR REPLACE INTO svg_file_views(item_id, workspace_id, svg_path)
+                VALUES (?, ?, ?)
+            }
+        }
+
+        query! {
+            pub fn get_svg_path(item_id: ItemId, workspace_id: WorkspaceId) -> Result<Option<PathBuf>> {
+                SELECT svg_path
+                FROM svg_file_views
+                WHERE item_id = ? AND workspace_id = ?
+            }
         }
     }
 }
@@ -383,7 +515,7 @@ mod tests {
     use workspace::{AppState, CloseActiveItem, MultiWorkspace, SaveIntent, Workspace};
 
     use super::{SvgFileView, SvgViewMode};
-    use workspace::item::Item as _;
+    use workspace::item::{Item as _, SerializableItem as _};
 
     const SVG: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" width="4" height="4"/>"#;
 
@@ -624,6 +756,62 @@ mod tests {
 
         set_mode(&view, SvgViewMode::Rendered, &multi_workspace, cx);
         cx.update(|cx| assert!(item.to_searchable_item_handle(cx).is_none()));
+    }
+
+    #[gpui::test]
+    async fn test_serialize_roundtrip(cx: &mut TestAppContext) {
+        let (_fs, project, workspace, multi_workspace) = svg_workspace(cx).await;
+        let view = open_view(cx, &project, &multi_workspace, "a.svg").await;
+        let workspace_id = multi_workspace
+            .update(cx, |_, _, cx| {
+                workspace.update(cx, |workspace, _| {
+                    workspace.set_random_database_id();
+                    workspace.database_id().unwrap()
+                })
+            })
+            .unwrap();
+        let flush = multi_workspace
+            .update(cx, |multi_workspace, window, cx| {
+                multi_workspace.flush_all_serialization(window, cx)
+            })
+            .unwrap();
+        for task in flush {
+            task.await;
+        }
+
+        let item_id = view.entity_id().as_u64();
+        let serialize = multi_workspace
+            .update(cx, |_, _, cx| {
+                workspace.update(cx, |workspace, cx| {
+                    view.update(cx, |view, cx| view.serialize(workspace, item_id, false, cx))
+                        .unwrap()
+                })
+            })
+            .unwrap();
+        serialize.await.unwrap();
+
+        let deserialize = multi_workspace
+            .update(cx, |_, window, cx| {
+                SvgFileView::deserialize(
+                    project.clone(),
+                    workspace.downgrade(),
+                    workspace_id,
+                    item_id,
+                    window,
+                    cx,
+                )
+            })
+            .unwrap();
+        let restored = deserialize.await.unwrap();
+        cx.run_until_parked();
+
+        cx.update(|cx| {
+            assert_eq!(
+                restored.read(cx).active_project_path(cx),
+                Some(project_path(&project, "a.svg", cx))
+            );
+            assert_eq!(restored.read(cx).mode(), SvgViewMode::Split);
+        });
     }
 
     #[gpui::test]
