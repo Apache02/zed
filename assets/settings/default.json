@@ -1907,8 +1907,9 @@
       // - none: Do not color blame entries based on age
       // - commit: Vary the commit color intensity
       // - heatmap: Vary a theme-aware heatmap color
-      // - gradient: Spread the file's commits evenly, by date, over the
-      //   theme's success (newest) → warning → error (oldest) colors
+      // - gradient: Spread the file's commits evenly, by date, over a
+      //   green (newest) → blue → yellow → orange (oldest) background,
+      //   with the newest commit set further apart from the rest
       "age_coloring": "none",
     },
     // Control which information is shown in the branch picker.

@@ -808,7 +808,7 @@ pub enum BlameAgeColoring {
     Commit,
     /// Color git blame entries by varying a theme-aware heatmap color.
     Heatmap,
-    /// Spread the file's commits evenly, by date, over the theme's success → warning → error colors.
+    /// Spread the file's commits evenly, by date, over a green (newest) → blue → yellow → orange (oldest) background.
     Gradient,
 }
 

@@ -857,7 +857,8 @@ fn parse_commit_details(
 
 /// Spreads the commits evenly over `0.0..=1.0` by date, newest first, rather
 /// than by absolute age, so that commits a few days apart still get clearly
-/// different colors.
+/// different colors. The newest commit is set apart by an extra empty step
+/// after it, as if one more commit sat between it and the rest.
 fn commit_gradient_positions(entries: &[BlameEntry]) -> HashMap<Oid, f32> {
     let mut commits = entries
         .iter()
@@ -871,11 +872,14 @@ fn commit_gradient_positions(entries: &[BlameEntry]) -> HashMap<Oid, f32> {
             .then_with(|| left_sha.as_bytes().cmp(right_sha.as_bytes()))
     });
 
-    let last_index = commits.len().saturating_sub(1).max(1) as f32;
+    let last_step = commits.len().max(1) as f32;
     commits
         .into_iter()
         .enumerate()
-        .map(|(index, (sha, _))| (sha, index as f32 / last_index))
+        .map(|(index, (sha, _))| {
+            let step = if index == 0 { 0 } else { index + 1 };
+            (sha, step as f32 / last_step)
+        })
         .collect()
 }
 
@@ -1679,16 +1683,18 @@ mod tests {
     }
 
     #[test]
-    fn test_commit_gradient_positions_spread_evenly() {
+    fn test_commit_gradient_positions_spread_evenly_after_newest() {
         let positions = commit_gradient_positions(&[
-            timed_blame_entry("1b1b1b", 0..1, Some(300)),
+            timed_blame_entry("1b1b1b", 0..1, Some(400)),
             timed_blame_entry("2c2c2c", 1..2, Some(100)),
-            timed_blame_entry("3d3d3d", 2..3, Some(200)),
+            timed_blame_entry("3d3d3d", 2..3, Some(300)),
+            timed_blame_entry("4e4e4e", 3..4, Some(200)),
         ]);
 
-        assert_eq!(positions.len(), 3);
+        assert_eq!(positions.len(), 4);
         assert_eq!(positions[&oid("1b1b1b")], 0.0);
         assert_eq!(positions[&oid("3d3d3d")], 0.5);
+        assert_eq!(positions[&oid("4e4e4e")], 0.75);
         assert_eq!(positions[&oid("2c2c2c")], 1.0);
     }
 

@@ -17,7 +17,7 @@ use git::{
 };
 use gpui::{
     ClipboardItem, Entity, Hsla, MouseButton, Pixels, Rems, Rgba, ScrollHandle, Subscription,
-    TextStyle, TextStyleRefinement, UnderlineStyle, WeakEntity, prelude::*,
+    TextStyle, TextStyleRefinement, UnderlineStyle, WeakEntity, prelude::*, rgb,
 };
 use markdown::{Markdown, MarkdownElement};
 use project::{
@@ -26,6 +26,7 @@ use project::{
 };
 use settings::Settings as _;
 use std::sync::Arc;
+use theme::Appearance;
 use theme_settings::ThemeSettings;
 use time::OffsetDateTime;
 use ui::{ContextMenu, CopyButton, Divider, prelude::*, tooltip_container};
@@ -579,7 +580,10 @@ impl BlameRenderer for GitBlameRenderer {
     }
 }
 
-const GRADIENT_BACKGROUND_OPACITY: f32 = 0.5;
+// Fixed palettes rather than theme colors: theme status colors are tuned for
+// thin markers and text, and wash out when used as a background fill.
+const LIGHT_GRADIENT_STOPS: [u32; 4] = [0xCDEFBC, 0xD9E4F9, 0xF7F6D7, 0xFFE3CA];
+const DARK_GRADIENT_STOPS: [u32; 4] = [0x405D32, 0x32405D, 0x5D5932, 0x5D4432];
 
 fn blame_entry_age_background(
     blame_entry: &BlameEntry,
@@ -592,11 +596,12 @@ fn blame_entry_age_background(
         return None;
     }
     if age_coloring == BlameAgeColoring::Gradient {
-        let status = cx.theme().status();
-        return gradient_position.map(|position| {
-            gradient_color(position, status.success, status.warning, status.error)
-                .opacity(GRADIENT_BACKGROUND_OPACITY)
-        });
+        let stops = match cx.theme().appearance() {
+            Appearance::Light => LIGHT_GRADIENT_STOPS,
+            Appearance::Dark => DARK_GRADIENT_STOPS,
+        }
+        .map(|stop| Hsla::from(rgb(stop)));
+        return gradient_position.map(|position| gradient_color(position, &stops));
     }
 
     let author_time = blame_entry.author_time?;
@@ -613,17 +618,18 @@ fn blame_entry_age_background(
     }
 }
 
-/// Interpolates in RGB rather than by hue, so that the path between two theme
-/// colors never sweeps through unrelated hues around the color wheel.
-fn gradient_color(position: f32, success: Hsla, warning: Hsla, error: Hsla) -> Hsla {
-    let position = position.clamp(0., 1.);
-    let (from, to, local_position) = if position <= 0.5 {
-        (success, warning, position * 2.)
-    } else {
-        (warning, error, (position - 0.5) * 2.)
+/// Interpolates in RGB rather than by hue, so that the path between two stops
+/// never sweeps through unrelated hues around the color wheel.
+fn gradient_color(position: f32, stops: &[Hsla]) -> Hsla {
+    let Some(last_index) = stops.len().checked_sub(1) else {
+        return Hsla::transparent_black();
     };
-    let from = Rgba::from(from);
-    let to = Rgba::from(to);
+    let scaled_position = position.clamp(0., 1.) * last_index as f32;
+    let from_index = (scaled_position.floor() as usize).min(last_index.saturating_sub(1));
+    let to_index = (from_index + 1).min(last_index);
+    let local_position = scaled_position - from_index as f32;
+    let from = Rgba::from(stops[from_index]);
+    let to = Rgba::from(stops[to_index]);
     let mix = |from: f32, to: f32| from + (to - from) * local_position;
     Hsla::from(Rgba {
         r: mix(from.r, to.r),
@@ -876,7 +882,7 @@ fn existing_blame_editor(
 #[cfg(test)]
 mod tests {
     use super::{blame_age_alpha, gradient_color};
-    use gpui::{Hsla, Rgba, hsla};
+    use gpui::{Hsla, Rgba, rgb};
 
     fn assert_rgb_close(actual: Hsla, expected: Hsla) {
         let actual = Rgba::from(actual);
@@ -894,30 +900,26 @@ mod tests {
     }
 
     #[test]
-    fn gradient_color_hits_theme_stops() {
-        let success = hsla(120. / 360., 0.6, 0.4, 1.);
-        let warning = hsla(50. / 360., 0.8, 0.5, 1.);
-        let error = hsla(0., 0.7, 0.5, 1.);
+    fn gradient_color_hits_every_stop() {
+        let stops = [
+            Hsla::from(rgb(0x00ff00)),
+            Hsla::from(rgb(0x0000ff)),
+            Hsla::from(rgb(0xffff00)),
+            Hsla::from(rgb(0xff0000)),
+        ];
 
-        assert_rgb_close(gradient_color(0.0, success, warning, error), success);
-        assert_rgb_close(gradient_color(0.5, success, warning, error), warning);
-        assert_rgb_close(gradient_color(1.0, success, warning, error), error);
+        assert_rgb_close(gradient_color(0.0, &stops), stops[0]);
+        assert_rgb_close(gradient_color(1. / 3., &stops), stops[1]);
+        assert_rgb_close(gradient_color(2. / 3., &stops), stops[2]);
+        assert_rgb_close(gradient_color(1.0, &stops), stops[3]);
+        assert_rgb_close(gradient_color(1.5, &stops), stops[3]);
+        assert_rgb_close(gradient_color(0.5, &stops), Hsla::from(rgb(0x808080)));
+    }
 
-        let quarter = Rgba::from(gradient_color(0.25, success, warning, error));
-        let success_rgb = Rgba::from(success);
-        let warning_rgb = Rgba::from(warning);
-        for (channel, from, to) in [
-            (quarter.r, success_rgb.r, warning_rgb.r),
-            (quarter.g, success_rgb.g, warning_rgb.g),
-            (quarter.b, success_rgb.b, warning_rgb.b),
-        ] {
-            if (from - to).abs() > 0.01 {
-                assert!(
-                    channel > from.min(to) && channel < from.max(to),
-                    "{channel} is not strictly between {from} and {to}"
-                );
-            }
-        }
+    #[test]
+    fn gradient_color_is_opaque() {
+        let stops = [Hsla::from(rgb(0x00ff00)), Hsla::from(rgb(0xff0000))];
+        assert_eq!(gradient_color(0.3, &stops).a, 1.0);
     }
 
     #[test]
