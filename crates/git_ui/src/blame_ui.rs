@@ -579,7 +579,7 @@ impl BlameRenderer for GitBlameRenderer {
     }
 }
 
-const GRADIENT_BACKGROUND_OPACITY: f32 = 0.2;
+const GRADIENT_BACKGROUND_OPACITY: f32 = 0.5;
 
 fn blame_entry_age_background(
     blame_entry: &BlameEntry,
