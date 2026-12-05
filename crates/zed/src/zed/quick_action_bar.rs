@@ -84,12 +84,14 @@ impl QuickActionBar {
         this
     }
 
-    // `act_as` rather than `downcast`, so items that wrap an editor (such as SVG file views)
-    // get the editor's quick actions too.
+    // Not `act_as::<Editor>`: many views (project search, diffs, diagnostics) expose an inner
+    // editor that way and must keep the bar hidden. SVG file views opt in explicitly.
     fn active_editor(&self, cx: &App) -> Option<Entity<Editor>> {
-        self.active_item
-            .as_ref()
-            .and_then(|item| item.act_as::<Editor>(cx))
+        let item = self.active_item.as_ref()?;
+        item.downcast::<Editor>().or_else(|| {
+            item.downcast::<SvgFileView>()
+                .map(|svg_file_view| svg_file_view.read(cx).editor().clone())
+        })
     }
 
     fn active_svg_file_view(&self) -> Option<Entity<SvgFileView>> {
@@ -799,10 +801,10 @@ impl ToolbarItemView for QuickActionBar {
         self._svg_file_view_subscription = self
             .active_svg_file_view()
             .map(|svg_file_view| cx.observe(&svg_file_view, |_, _, cx| cx.notify()));
-        if let Some(active_item) = active_pane_item {
+        if active_pane_item.is_some() {
             self._inlay_hints_enabled_subscription.take();
 
-            if let Some(editor) = active_item.act_as::<Editor>(cx) {
+            if let Some(editor) = self.active_editor(cx) {
                 let (
                     mut inlay_hints_enabled,
                     mut supports_inlay_hints,

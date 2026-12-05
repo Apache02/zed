@@ -91,8 +91,22 @@ impl SvgFileView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let image = cx.new(|cx| SvgImage::new(Some(buffer.clone()), window, cx));
         let editor = cx.new(|cx| Editor::for_buffer(buffer.clone(), Some(project), window, cx));
+        let mode = cx
+            .try_global::<LastSvgViewMode>()
+            .map(|last| last.0)
+            .unwrap_or_default();
+        Self::with_editor(buffer, editor, mode, window, cx)
+    }
+
+    fn with_editor(
+        buffer: Entity<Buffer>,
+        editor: Entity<Editor>,
+        mode: SvgViewMode,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let image = cx.new(|cx| SvgImage::new(Some(buffer.clone()), window, cx));
         let editor_subscription = cx.subscribe(&editor, |_, _, event: &EditorEvent, cx| {
             cx.emit(event.clone())
         });
@@ -101,10 +115,7 @@ impl SvgFileView {
             editor,
             image,
             image_focus_handle: cx.focus_handle(),
-            mode: cx
-                .try_global::<LastSvgViewMode>()
-                .map(|last| last.0)
-                .unwrap_or_default(),
+            mode,
             _subscriptions: vec![editor_subscription],
         }
     }
@@ -197,9 +208,14 @@ impl SerializableItem for SvgFileView {
         &mut self,
         workspace: &mut Workspace,
         item_id: ItemId,
-        _closing: bool,
+        closing: bool,
         cx: &mut Context<Self>,
     ) -> Option<Task<Result<()>>> {
+        // Only the path is stored, not unsaved contents. Returning `None` makes the workspace
+        // ask to save instead of treating the dirty tab as restorable on hot exit.
+        if closing && self.buffer.read(cx).is_dirty() {
+            return None;
+        }
         let workspace_id = workspace.database_id()?;
         let svg_path = project::File::from_dyn(self.buffer.read(cx).file())?.abs_path(cx);
         let db = persistence::SvgFileViewDb::global(cx);
@@ -387,6 +403,28 @@ impl Item for SvgFileView {
         self.editor.update(cx, |editor, cx| {
             Item::set_nav_history(editor, history, window, cx)
         });
+    }
+
+    fn can_split(&self) -> bool {
+        true
+    }
+
+    fn clone_on_split(
+        &self,
+        workspace_id: Option<WorkspaceId>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Task<Option<Entity<Self>>> {
+        let editor_clone = self.editor.update(cx, |editor, cx| {
+            editor.clone_on_split(workspace_id, window, cx)
+        });
+        let buffer = self.buffer.clone();
+        let mode = self.mode;
+        cx.spawn_in(window, async move |_, cx| {
+            let editor = editor_clone.await?;
+            cx.update(|window, cx| cx.new(|cx| Self::with_editor(buffer, editor, mode, window, cx)))
+                .ok()
+        })
     }
 
     fn is_dirty(&self, cx: &App) -> bool {
@@ -813,6 +851,58 @@ mod tests {
                 Some(project_path(&project, "a.svg", cx))
             );
             assert_eq!(restored.read(cx).mode(), SvgViewMode::Split);
+        });
+    }
+
+    #[gpui::test]
+    async fn test_dirty_view_is_not_hot_exit_serialized(cx: &mut TestAppContext) {
+        let (_fs, project, workspace, multi_workspace) = svg_workspace(cx).await;
+        let view = open_view(cx, &project, &multi_workspace, "a.svg").await;
+        multi_workspace
+            .update(cx, |_, window, cx| {
+                let editor = view.read(cx).editor().clone();
+                editor.update(cx, |editor, cx| editor.insert("x", window, cx));
+                workspace.update(cx, |workspace, cx| {
+                    workspace.set_random_database_id();
+                    let item_id = view.entity_id().as_u64();
+                    view.update(cx, |view, cx| {
+                        assert!(view.serialize(workspace, item_id, true, cx).is_none());
+                        assert!(view.serialize(workspace, item_id, false, cx).is_some());
+                    });
+                });
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
+    async fn test_split_clones_view(cx: &mut TestAppContext) {
+        let (_fs, project, workspace, multi_workspace) = svg_workspace(cx).await;
+        let view = open_view(cx, &project, &multi_workspace, "a.svg").await;
+        set_mode(&view, SvgViewMode::Rendered, &multi_workspace, cx);
+
+        let split = multi_workspace
+            .update(cx, |_, window, cx| {
+                workspace.update(cx, |workspace, cx| {
+                    let pane = workspace.active_pane().clone();
+                    workspace.split_and_clone(pane, workspace::SplitDirection::Right, window, cx)
+                })
+            })
+            .unwrap();
+        let new_pane = split.await.unwrap();
+        cx.run_until_parked();
+
+        cx.update(|cx| {
+            let clone = new_pane
+                .read(cx)
+                .active_item()
+                .and_then(|item| item.downcast::<SvgFileView>())
+                .unwrap();
+            assert_ne!(clone.entity_id(), view.entity_id());
+            assert_eq!(clone.read(cx).mode(), SvgViewMode::Rendered);
+            assert_eq!(
+                clone.read(cx).buffer.entity_id(),
+                view.read(cx).buffer.entity_id()
+            );
         });
     }
 
