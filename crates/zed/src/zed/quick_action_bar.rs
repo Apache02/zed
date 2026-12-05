@@ -20,6 +20,7 @@ use project::{
     project_settings::{DiagnosticSeverity, ProjectSettings},
 };
 use search::{BufferSearchBar, buffer_search};
+use svg_preview::svg_file_view::{SvgFileView, SvgViewMode};
 use settings::{GitDiffBaseSetting, Settings, SettingsStore, update_settings_file};
 use ui::{
     ButtonStyle, ContextMenu, ContextMenuEntry, DocumentationSide, IconButton, IconName, IconSize,
@@ -36,6 +37,7 @@ const MAX_CODE_ACTION_MENU_LINES: u32 = 16;
 
 pub struct QuickActionBar {
     _inlay_hints_enabled_subscription: Option<Subscription>,
+    _svg_file_view_subscription: Option<Subscription>,
     _ai_settings_subscription: Subscription,
     active_item: Option<Box<dyn ItemHandle>>,
     buffer_search_bar: Entity<BufferSearchBar>,
@@ -67,6 +69,7 @@ impl QuickActionBar {
 
         let mut this = Self {
             _inlay_hints_enabled_subscription: None,
+            _svg_file_view_subscription: None,
             _ai_settings_subscription: ai_settings_subscription,
             active_item: None,
             buffer_search_bar,
@@ -81,10 +84,18 @@ impl QuickActionBar {
         this
     }
 
-    fn active_editor(&self) -> Option<Entity<Editor>> {
+    // `act_as` rather than `downcast`, so items that wrap an editor (such as SVG file views)
+    // get the editor's quick actions too.
+    fn active_editor(&self, cx: &App) -> Option<Entity<Editor>> {
         self.active_item
             .as_ref()
-            .and_then(|item| item.downcast::<Editor>())
+            .and_then(|item| item.act_as::<Editor>(cx))
+    }
+
+    fn active_svg_file_view(&self) -> Option<Entity<SvgFileView>> {
+        self.active_item
+            .as_ref()
+            .and_then(|item| item.downcast::<SvgFileView>())
     }
 
     fn apply_settings(&mut self, cx: &mut Context<Self>) {
@@ -92,13 +103,13 @@ impl QuickActionBar {
         if new_show != self.show {
             self.show = new_show;
             cx.emit(ToolbarItemEvent::ChangeLocation(
-                self.get_toolbar_item_location(),
+                self.get_toolbar_item_location(cx),
             ));
         }
     }
 
-    fn get_toolbar_item_location(&self) -> ToolbarItemLocation {
-        if self.show && self.active_editor().is_some() {
+    fn get_toolbar_item_location(&self, cx: &App) -> ToolbarItemLocation {
+        if self.show && self.active_editor(cx).is_some() {
             ToolbarItemLocation::PrimaryRight
         } else {
             ToolbarItemLocation::Hidden
@@ -108,9 +119,16 @@ impl QuickActionBar {
 
 impl Render for QuickActionBar {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let Some(editor) = self.active_editor() else {
+        let Some(editor) = self.active_editor(cx) else {
             return div().id("empty quick action bar");
         };
+        if let Some(svg_file_view) = self.active_svg_file_view()
+            && svg_file_view.read(cx).mode() == SvgViewMode::Rendered
+        {
+            return h_flex()
+                .id("quick action bar")
+                .children(self.render_preview_button(cx));
+        }
 
         let supports_inlay_hints = editor.update(cx, |editor, cx| editor.supports_inlay_hints(cx));
         let supports_semantic_tokens =
@@ -778,10 +796,13 @@ impl ToolbarItemView for QuickActionBar {
         cx: &mut Context<Self>,
     ) -> ToolbarItemLocation {
         self.active_item = active_pane_item.map(ItemHandle::boxed_clone);
+        self._svg_file_view_subscription = self
+            .active_svg_file_view()
+            .map(|svg_file_view| cx.observe(&svg_file_view, |_, _, cx| cx.notify()));
         if let Some(active_item) = active_pane_item {
             self._inlay_hints_enabled_subscription.take();
 
-            if let Some(editor) = active_item.downcast::<Editor>() {
+            if let Some(editor) = active_item.act_as::<Editor>(cx) {
                 let (
                     mut inlay_hints_enabled,
                     mut supports_inlay_hints,
@@ -818,6 +839,6 @@ impl ToolbarItemView for QuickActionBar {
                     }));
             }
         }
-        self.get_toolbar_item_location()
+        self.get_toolbar_item_location(cx)
     }
 }
