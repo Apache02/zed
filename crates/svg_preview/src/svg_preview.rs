@@ -10,7 +10,13 @@ actions!(
     svg,
     [
         /// Opens a following SVG preview that syncs with the editor.
-        OpenFollowingPreview
+        OpenFollowingPreview,
+        /// Shows only the source of the SVG file.
+        ShowText,
+        /// Shows the source and the rendered SVG side by side.
+        ShowSplit,
+        /// Shows only the rendered SVG.
+        ShowRendered
     ]
 );
 

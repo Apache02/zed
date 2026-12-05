@@ -4,21 +4,22 @@ use std::sync::Arc;
 use anyhow::Result;
 use editor::{Editor, EditorEvent};
 use gpui::{
-    AnyElement, AnyEntity, App, AppContext as _, Context, Entity, EntityId, EventEmitter, FocusHandle, Focusable,
-    Font, IntoElement, ParentElement, Point, Pixels, Render, SharedString, Styled, Subscription,
-    Task, Window, div,
+    AnyElement, AnyEntity, App, AppContext as _, Context, Entity, EntityId, EventEmitter,
+    FocusHandle, Focusable, Font, Global, IntoElement, ParentElement, Pixels, Point, Render,
+    SharedString, Styled, Subscription, Task, Window, div,
 };
 use language::{Buffer, HighlightedText};
 use multi_buffer::MultiBuffer;
 use project::{Project, ProjectEntryId, ProjectPath};
-use ui::Icon;
+use ui::prelude::*;
 use workspace::item::{
     Item, ItemBufferKind, ItemEvent, ProjectItem, SaveOptions, TabContentParams,
 };
 use workspace::searchable::SearchableItemHandle;
 use workspace::{ItemNavHistory, Pane, ToolbarItemLocation, Workspace};
 
-use crate::svg_preview_view::SvgPreviewView;
+use crate::svg_preview_view::{SvgImage, SvgPreviewView};
+use crate::{OpenPreview, OpenPreviewToTheSide, ShowRendered, ShowSplit, ShowText};
 
 /// An SVG file opened from the project, before a view is built for it.
 pub struct SvgFile {
@@ -56,15 +57,51 @@ impl project::ProjectItem for SvgFile {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SvgViewMode {
+    Text,
+    #[default]
+    Split,
+    Rendered,
+}
+
+/// The mode chosen last in any SVG tab; new tabs start in it until Zed restarts.
+#[derive(Default)]
+struct LastSvgViewMode(SvgViewMode);
+
+impl Global for LastSvgViewMode {}
+
 /// A tab for an SVG file that shows its source, its rendering, or both.
 pub struct SvgFileView {
     editor: Entity<Editor>,
+    image: Entity<SvgImage>,
+    image_focus_handle: FocusHandle,
+    mode: SvgViewMode,
     _subscriptions: Vec<Subscription>,
 }
 
 impl SvgFileView {
     pub fn editor(&self) -> &Entity<Editor> {
         &self.editor
+    }
+
+    pub fn mode(&self) -> SvgViewMode {
+        self.mode
+    }
+
+    pub fn set_mode(&mut self, mode: SvgViewMode, window: &mut Window, cx: &mut Context<Self>) {
+        cx.set_global(LastSvgViewMode(mode));
+        if self.mode == mode {
+            return;
+        }
+        let had_focus = self.editor.focus_handle(cx).contains_focused(window, cx)
+            || self.image_focus_handle.contains_focused(window, cx);
+        self.mode = mode;
+        if had_focus {
+            let focus_handle = self.focus_handle(cx);
+            window.focus(&focus_handle, cx);
+        }
+        cx.notify();
     }
 }
 
@@ -79,11 +116,18 @@ impl ProjectItem for SvgFileView {
         cx: &mut Context<Self>,
     ) -> Self {
         let buffer = item.read(cx).buffer.clone();
+        let image = cx.new(|cx| SvgImage::new(Some(buffer.clone()), window, cx));
         let editor = cx.new(|cx| Editor::for_buffer(buffer, Some(project), window, cx));
         let editor_subscription =
             cx.subscribe(&editor, |_, _, event: &EditorEvent, cx| cx.emit(event.clone()));
         Self {
             editor,
+            image,
+            image_focus_handle: cx.focus_handle(),
+            mode: cx
+                .try_global::<LastSvgViewMode>()
+                .map(|last| last.0)
+                .unwrap_or_default(),
             _subscriptions: vec![editor_subscription],
         }
     }
@@ -93,13 +137,53 @@ impl EventEmitter<EditorEvent> for SvgFileView {}
 
 impl Focusable for SvgFileView {
     fn focus_handle(&self, cx: &App) -> FocusHandle {
-        self.editor.focus_handle(cx)
+        match self.mode {
+            SvgViewMode::Text | SvgViewMode::Split => self.editor.focus_handle(cx),
+            SvgViewMode::Rendered => self.image_focus_handle.clone(),
+        }
     }
 }
 
 impl Render for SvgFileView {
-    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
-        div().size_full().child(self.editor.clone())
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let image = div()
+            .id("svg-file-view-image")
+            .track_focus(&self.image_focus_handle)
+            .size_full()
+            .child(self.image.clone());
+
+        h_flex()
+            .key_context("SvgFileView")
+            .size_full()
+            .on_action(cx.listener(|this, _: &ShowText, window, cx| {
+                this.set_mode(SvgViewMode::Text, window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &ShowSplit, window, cx| {
+                this.set_mode(SvgViewMode::Split, window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &ShowRendered, window, cx| {
+                this.set_mode(SvgViewMode::Rendered, window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &OpenPreview, window, cx| {
+                this.set_mode(SvgViewMode::Rendered, window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &OpenPreviewToTheSide, window, cx| {
+                this.set_mode(SvgViewMode::Split, window, cx)
+            }))
+            .map(|this| match self.mode {
+                SvgViewMode::Text => this.child(self.editor.clone()),
+                SvgViewMode::Rendered => this.child(image),
+                SvgViewMode::Split => this
+                    .child(div().flex_1().h_full().child(self.editor.clone()))
+                    .child(
+                        div()
+                            .flex_1()
+                            .h_full()
+                            .border_l_1()
+                            .border_color(cx.theme().colors().border)
+                            .child(image),
+                    ),
+            })
     }
 }
 
@@ -250,7 +334,10 @@ impl Item for SvgFileView {
     }
 
     fn as_searchable(&self, _: &Entity<Self>, _: &App) -> Option<Box<dyn SearchableItemHandle>> {
-        Some(Box::new(self.editor.clone()))
+        match self.mode {
+            SvgViewMode::Text | SvgViewMode::Split => Some(Box::new(self.editor.clone())),
+            SvgViewMode::Rendered => None,
+        }
     }
 
     fn breadcrumb_location(&self, cx: &App) -> ToolbarItemLocation {
@@ -295,7 +382,8 @@ mod tests {
     use workspace::item::ItemHandle;
     use workspace::{AppState, CloseActiveItem, MultiWorkspace, SaveIntent, Workspace};
 
-    use super::SvgFileView;
+    use super::{SvgFileView, SvgViewMode};
+    use workspace::item::Item as _;
 
     const SVG: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" width="4" height="4"/>"#;
 
@@ -421,6 +509,121 @@ mod tests {
         cx.update(|cx| assert!(!item.is_dirty(cx)));
         let saved = fs.load(Path::new(path!("/project/a.svg"))).await.unwrap();
         assert!(saved.contains("<!-- x -->"));
+    }
+
+    async fn open_view(
+        cx: &mut TestAppContext,
+        project: &Entity<Project>,
+        multi_workspace: &WindowHandle<MultiWorkspace>,
+        path: &str,
+    ) -> Entity<SvgFileView> {
+        open(cx, project, multi_workspace, path)
+            .await
+            .downcast::<SvgFileView>()
+            .unwrap()
+    }
+
+    fn set_mode(
+        view: &Entity<SvgFileView>,
+        mode: SvgViewMode,
+        multi_workspace: &WindowHandle<MultiWorkspace>,
+        cx: &mut TestAppContext,
+    ) {
+        multi_workspace
+            .update(cx, |_, window, cx| {
+                view.update(cx, |view, cx| view.set_mode(mode, window, cx))
+            })
+            .unwrap();
+        cx.run_until_parked();
+    }
+
+    fn mode(view: &Entity<SvgFileView>, cx: &TestAppContext) -> SvgViewMode {
+        cx.read(|cx| view.read(cx).mode())
+    }
+
+    #[gpui::test]
+    async fn test_default_mode_is_split(cx: &mut TestAppContext) {
+        let (_fs, project, _workspace, multi_workspace) = svg_workspace(cx).await;
+        let view = open_view(cx, &project, &multi_workspace, "a.svg").await;
+        assert_eq!(mode(&view, cx), SvgViewMode::Split);
+    }
+
+    #[gpui::test]
+    async fn test_mode_is_remembered_for_new_views(cx: &mut TestAppContext) {
+        let (_fs, project, _workspace, multi_workspace) = svg_workspace(cx).await;
+        let first = open_view(cx, &project, &multi_workspace, "a.svg").await;
+        set_mode(&first, SvgViewMode::Text, &multi_workspace, cx);
+
+        let second = open_view(cx, &project, &multi_workspace, "B.SVG").await;
+        assert_eq!(mode(&second, cx), SvgViewMode::Text);
+
+        set_mode(&second, SvgViewMode::Rendered, &multi_workspace, cx);
+        assert_eq!(mode(&first, cx), SvgViewMode::Text);
+    }
+
+    #[gpui::test]
+    async fn test_switching_modes_keeps_unsaved_text(cx: &mut TestAppContext) {
+        let (_fs, project, _workspace, multi_workspace) = svg_workspace(cx).await;
+        let view = open_view(cx, &project, &multi_workspace, "a.svg").await;
+        let editor = cx.read(|cx| view.read(cx).editor().clone());
+        multi_workspace
+            .update(cx, |_, window, cx| {
+                editor.update(cx, |editor, cx| editor.insert("<!-- x -->", window, cx))
+            })
+            .unwrap();
+        let (text_before, cursor_before) = cx.read(|cx| {
+            let editor = editor.read(cx);
+            (editor.text(cx), editor.selections.newest_anchor().head())
+        });
+
+        set_mode(&view, SvgViewMode::Rendered, &multi_workspace, cx);
+        set_mode(&view, SvgViewMode::Text, &multi_workspace, cx);
+
+        cx.read(|cx| {
+            let editor = editor.read(cx);
+            assert_eq!(editor.text(cx), text_before);
+            assert_eq!(editor.selections.newest_anchor().head(), cursor_before);
+            assert!(view.read(cx).is_dirty(cx));
+        });
+    }
+
+    #[gpui::test]
+    async fn test_actions_switch_mode(cx: &mut TestAppContext) {
+        let (_fs, project, _workspace, multi_workspace) = svg_workspace(cx).await;
+        let view = open_view(cx, &project, &multi_workspace, "a.svg").await;
+
+        cx.dispatch_action(multi_workspace.into(), crate::ShowRendered);
+        cx.run_until_parked();
+        assert_eq!(mode(&view, cx), SvgViewMode::Rendered);
+
+        cx.dispatch_action(multi_workspace.into(), crate::ShowText);
+        cx.run_until_parked();
+        assert_eq!(mode(&view, cx), SvgViewMode::Text);
+
+        cx.dispatch_action(multi_workspace.into(), crate::OpenPreviewToTheSide);
+        cx.run_until_parked();
+        assert_eq!(mode(&view, cx), SvgViewMode::Split);
+
+        cx.dispatch_action(multi_workspace.into(), crate::OpenPreview);
+        cx.run_until_parked();
+        assert_eq!(mode(&view, cx), SvgViewMode::Rendered);
+
+        cx.dispatch_action(multi_workspace.into(), crate::ShowSplit);
+        cx.run_until_parked();
+        assert_eq!(mode(&view, cx), SvgViewMode::Split);
+    }
+
+    #[gpui::test]
+    async fn test_not_searchable_in_rendered(cx: &mut TestAppContext) {
+        let (_fs, project, _workspace, multi_workspace) = svg_workspace(cx).await;
+        let item = open(cx, &project, &multi_workspace, "a.svg").await;
+        let view = item.downcast::<SvgFileView>().unwrap();
+
+        set_mode(&view, SvgViewMode::Text, &multi_workspace, cx);
+        cx.update(|cx| assert!(item.to_searchable_item_handle(cx).is_some()));
+
+        set_mode(&view, SvgViewMode::Rendered, &multi_workspace, cx);
+        cx.update(|cx| assert!(item.to_searchable_item_handle(cx).is_none()));
     }
 
     #[gpui::test]
