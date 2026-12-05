@@ -16,16 +16,17 @@ use git::{
     repository::{CommitSummary, RepoPath},
 };
 use gpui::{
-    ClipboardItem, Entity, Hsla, MouseButton, Pixels, Rems, ScrollHandle, Subscription, TextStyle,
-    TextStyleRefinement, UnderlineStyle, WeakEntity, prelude::*,
+    ClipboardItem, Entity, Hsla, MouseButton, Pixels, Rems, Rgba, ScrollHandle, Subscription,
+    TextStyle, TextStyleRefinement, UnderlineStyle, WeakEntity, prelude::*, rgb,
 };
 use markdown::{Markdown, MarkdownElement};
 use project::{
     git_store::Repository,
-    project_settings::{InlineBlameLocation, ProjectSettings},
+    project_settings::{BlameAgeColoring, InlineBlameLocation, ProjectSettings},
 };
 use settings::Settings as _;
 use std::sync::Arc;
+use theme::Appearance;
 use theme_settings::ThemeSettings;
 use time::OffsetDateTime;
 use ui::{ContextMenu, CopyButton, Divider, prelude::*, tooltip_container};
@@ -179,6 +180,7 @@ impl BlameRenderer for GitBlameRenderer {
         blame_entry: BlameEntry,
         details: Option<ParsedCommitMessage>,
         tag_names: Vec<SharedString>,
+        gradient_position: Option<f32>,
         repository: Entity<Repository>,
         workspace: WeakEntity<Workspace>,
         editor: Entity<Editor>,
@@ -195,10 +197,8 @@ impl BlameRenderer for GitBlameRenderer {
         let short_commit_id = blame_entry.sha.display_short();
         let author_name = blame_entry.author.as_deref().unwrap_or("<no name>");
         let name = util::truncate_and_trailoff(author_name, GIT_BLAME_MAX_AUTHOR_CHARS_DISPLAYED);
-        let is_highlighted = editor
-            .read(cx)
-            .blame()
-            .is_some_and(|blame| blame.read(cx).highlighted_sha() == Some(blame_entry.sha));
+        let age_background =
+            blame_entry_age_background(&blame_entry, sha_color, gradient_position, cx);
 
         let avatar = if ProjectSettings::get_global(cx).git.blame.show_avatar {
             let author_email = blame_entry.author_mail.as_ref().map(|email| {
@@ -234,9 +234,7 @@ impl BlameRenderer for GitBlameRenderer {
                         .font(style.font())
                         .line_height(style.line_height)
                         .text_color(cx.theme().status().hint)
-                        .when(is_highlighted, |this| {
-                            this.bg(cx.theme().colors().element_selected)
-                        })
+                        .when_some(age_background, |this, background| this.bg(background))
                         .child(
                             h_flex()
                                 .gap_2()
@@ -582,6 +580,90 @@ impl BlameRenderer for GitBlameRenderer {
     }
 }
 
+// Fixed palettes rather than theme colors: theme status colors are tuned for
+// thin markers and text, and wash out when used as a background fill.
+const LIGHT_GRADIENT_STOPS: [u32; 4] = [0xCDEFBC, 0xD9E4F9, 0xF7F6D7, 0xFFE3CA];
+const DARK_GRADIENT_STOPS: [u32; 4] = [0x405D32, 0x32405D, 0x5D5932, 0x5D4432];
+
+fn blame_entry_age_background(
+    blame_entry: &BlameEntry,
+    sha_color: Hsla,
+    gradient_position: Option<f32>,
+    cx: &App,
+) -> Option<Hsla> {
+    let age_coloring = ProjectSettings::get_global(cx).git.blame.age_coloring;
+    if age_coloring == BlameAgeColoring::None {
+        return None;
+    }
+    if age_coloring == BlameAgeColoring::Gradient {
+        let stops = match cx.theme().appearance() {
+            Appearance::Light => LIGHT_GRADIENT_STOPS,
+            Appearance::Dark => DARK_GRADIENT_STOPS,
+        }
+        .map(|stop| Hsla::from(rgb(stop)));
+        return gradient_position.map(|position| gradient_color(position, &stops));
+    }
+
+    let author_time = blame_entry.author_time?;
+    let age_seconds = OffsetDateTime::now_utc()
+        .unix_timestamp()
+        .saturating_sub(author_time);
+    let alpha = blame_age_background_alpha(blame_age_alpha(age_seconds));
+
+    match age_coloring {
+        BlameAgeColoring::None => None,
+        BlameAgeColoring::Commit => Some(sha_color.opacity(alpha)),
+        BlameAgeColoring::Heatmap => Some(cx.theme().status().info.opacity(alpha)),
+        BlameAgeColoring::Gradient => None,
+    }
+}
+
+/// Interpolates in RGB rather than by hue, so that the path between two stops
+/// never sweeps through unrelated hues around the color wheel.
+fn gradient_color(position: f32, stops: &[Hsla]) -> Hsla {
+    let Some(last_index) = stops.len().checked_sub(1) else {
+        return Hsla::transparent_black();
+    };
+    let scaled_position = position.clamp(0., 1.) * last_index as f32;
+    let from_index = (scaled_position.floor() as usize).min(last_index.saturating_sub(1));
+    let to_index = (from_index + 1).min(last_index);
+    let local_position = scaled_position - from_index as f32;
+    let from = Rgba::from(stops[from_index]);
+    let to = Rgba::from(stops[to_index]);
+    let mix = |from: f32, to: f32| from + (to - from) * local_position;
+    Hsla::from(Rgba {
+        r: mix(from.r, to.r),
+        g: mix(from.g, to.g),
+        b: mix(from.b, to.b),
+        a: mix(from.a, to.a),
+    })
+}
+
+fn blame_age_background_alpha(age_alpha: f32) -> f32 {
+    0.04 + age_alpha * 0.18
+}
+
+fn blame_age_alpha(age_seconds: i64) -> f32 {
+    const HOUR: i64 = 60 * 60;
+    const DAY: i64 = 24 * HOUR;
+    const WEEK: i64 = 7 * DAY;
+    const MONTH: i64 = 30 * DAY;
+    const QUARTER: i64 = 3 * MONTH;
+    const HALF_YEAR: i64 = 6 * MONTH;
+    const YEAR: i64 = 365 * DAY;
+
+    match age_seconds {
+        ..HOUR => 1.0,
+        HOUR..DAY => 0.9,
+        DAY..WEEK => 0.75,
+        WEEK..MONTH => 0.6,
+        MONTH..QUARTER => 0.45,
+        QUARTER..HALF_YEAR => 0.3,
+        HALF_YEAR..YEAR => 0.15,
+        _ => 0.0,
+    }
+}
+
 fn deploy_blame_entry_context_menu(
     blame_entry: &BlameEntry,
     details: Option<&ParsedCommitMessage>,
@@ -795,4 +877,60 @@ fn existing_blame_editor(
             let blob = (file.as_ref() as &dyn std::any::Any).downcast_ref::<GitBlob>()?;
             (blob.path == *path).then_some(editor)
         })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{blame_age_alpha, gradient_color};
+    use gpui::{Hsla, Rgba, rgb};
+
+    fn assert_rgb_close(actual: Hsla, expected: Hsla) {
+        let actual = Rgba::from(actual);
+        let expected = Rgba::from(expected);
+        for (actual_channel, expected_channel) in [
+            (actual.r, expected.r),
+            (actual.g, expected.g),
+            (actual.b, expected.b),
+        ] {
+            assert!(
+                (actual_channel - expected_channel).abs() < 0.01,
+                "expected {expected:?}, got {actual:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn gradient_color_hits_every_stop() {
+        let stops = [
+            Hsla::from(rgb(0x00ff00)),
+            Hsla::from(rgb(0x0000ff)),
+            Hsla::from(rgb(0xffff00)),
+            Hsla::from(rgb(0xff0000)),
+        ];
+
+        assert_rgb_close(gradient_color(0.0, &stops), stops[0]);
+        assert_rgb_close(gradient_color(1. / 3., &stops), stops[1]);
+        assert_rgb_close(gradient_color(2. / 3., &stops), stops[2]);
+        assert_rgb_close(gradient_color(1.0, &stops), stops[3]);
+        assert_rgb_close(gradient_color(1.5, &stops), stops[3]);
+        assert_rgb_close(gradient_color(0.5, &stops), Hsla::from(rgb(0x808080)));
+    }
+
+    #[test]
+    fn gradient_color_is_opaque() {
+        let stops = [Hsla::from(rgb(0x00ff00)), Hsla::from(rgb(0xff0000))];
+        assert_eq!(gradient_color(0.3, &stops).a, 1.0);
+    }
+
+    #[test]
+    fn blame_age_alpha_decreases_with_age() {
+        let one_hour = 60 * 60;
+        let two_days = 2 * 24 * 60 * 60;
+        let two_weeks = 14 * 24 * 60 * 60;
+        let two_years = 2 * 365 * 24 * 60 * 60;
+
+        assert!(blame_age_alpha(one_hour) > blame_age_alpha(two_days));
+        assert!(blame_age_alpha(two_days) > blame_age_alpha(two_weeks));
+        assert!(blame_age_alpha(two_weeks) > blame_age_alpha(two_years));
+    }
 }

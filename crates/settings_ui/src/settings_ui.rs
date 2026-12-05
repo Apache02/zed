@@ -584,6 +584,7 @@ fn init_renderers(cx: &mut App) {
         .add_basic_renderer::<settings::GitDiffBaseSetting>(render_dropdown)
         .add_basic_renderer::<settings::GitPathStyle>(render_dropdown)
         .add_basic_renderer::<settings::InlineBlameLocation>(render_dropdown)
+        .add_basic_renderer::<settings::BlameAgeColoring>(render_dropdown)
         .add_basic_renderer::<settings::DiagnosticSeverityContent>(render_dropdown)
         .add_basic_renderer::<settings::SeedQuerySetting>(render_dropdown)
         .add_basic_renderer::<settings::DoubleClickInMultibuffer>(render_dropdown)
@@ -5679,6 +5680,35 @@ pub mod test {
                 });
             }
         };
+    }
+
+    #[gpui::test]
+    fn git_blame_age_coloring_has_renderer(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            register_settings(cx);
+            let app_state = AppState::test(cx);
+            AppState::set_global(app_state, cx);
+            init_renderers(cx);
+
+            let field_type = page_data::settings_data(cx)
+                .iter()
+                .flat_map(|page| page.items.iter())
+                .find_map(|item| match item {
+                    SettingsPageItem::SettingItem(setting_item)
+                        if setting_item.field.json_path() == Some("git.blame.age_coloring") =>
+                    {
+                        Some(AnySettingField::type_id(setting_item.field.as_ref()))
+                    }
+                    _ => None,
+                })
+                .expect("git.blame.age_coloring is listed in the settings UI");
+
+            let renderer = cx.default_global::<SettingFieldRenderer>().clone();
+            assert!(
+                renderer.renderers.borrow().contains_key(&field_type),
+                "git.blame.age_coloring has no renderer, so the settings UI shows NO RENDERER"
+            );
+        });
     }
 
     #[gpui::test]
