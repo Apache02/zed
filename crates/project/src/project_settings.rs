@@ -639,6 +639,10 @@ pub struct BlameSettings {
     ///
     /// Default: none
     pub age_coloring: BlameAgeColoring,
+    /// Whether to show the short commit SHA.
+    ///
+    /// Default: true
+    pub show_sha: bool,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -810,6 +814,7 @@ impl Settings for ProjectSettings {
                     date_style: blame.date_style.unwrap(),
                     show_avatar: blame.show_avatar.unwrap(),
                     age_coloring: blame.age_coloring.unwrap().into(),
+                    show_sha: blame.show_sha.unwrap(),
                 }
             },
             branch_picker: {

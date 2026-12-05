@@ -1911,6 +1911,8 @@
       //   green (newest) → blue → yellow → orange (oldest) background,
       //   with the newest commit set further apart from the rest
       "age_coloring": "none",
+      // Show the short commit SHA in the blame gutter.
+      "show_sha": true,
     },
     // Control which information is shown in the branch picker.
     "branch_picker": {
