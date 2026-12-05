@@ -835,6 +835,10 @@ pub struct BlameSettings {
     ///
     /// Default: true
     pub show_avatar: Option<bool>,
+    /// Whether to show the short commit SHA.
+    ///
+    /// Default: true
+    pub show_sha: Option<bool>,
 }
 
 #[with_fallible_options]

@@ -12565,7 +12565,7 @@ impl EditorSnapshot {
                         let renderer = cx.global::<GlobalBlameRenderer>().0.clone();
 
                         let max_char_count = max_author_length.min(renderer.max_author_length())
-                            + ::git::SHORT_SHA_LENGTH
+                            + renderer.max_sha_length(cx)
                             + renderer.max_timestamp_width(cx);
 
                         ch_advance * max_char_count

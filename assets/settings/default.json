@@ -1901,6 +1901,8 @@
       // Show "relative" or "absolute" dates in the blame gutter.
       "date_style": "relative",
       "show_avatar": true,
+      // Show the short commit SHA in the blame gutter.
+      "show_sha": true,
     },
     // Control which information is shown in the branch picker.
     "branch_picker": {

@@ -214,4 +214,30 @@ mod tests {
                 .unwrap_or(0)
         );
     }
+
+    #[gpui::test]
+    fn blame_gutter_width_skips_hidden_sha(cx: &mut App) {
+        init(cx);
+        assert_eq!(GitBlameRenderer.max_sha_length(cx), git::SHORT_SHA_LENGTH);
+
+        SettingsStore::update_global(cx, |store, cx| {
+            store.update_user_settings(cx, |content| {
+                content
+                    .git
+                    .get_or_insert_default()
+                    .blame
+                    .get_or_insert_default()
+                    .show_sha = Some(false);
+            });
+        });
+        assert_eq!(GitBlameRenderer.max_sha_length(cx), 0);
+    }
+
+    #[test]
+    fn blame_gutter_gaps_match_visible_items() {
+        assert_eq!(crate::blame_ui::blame_gutter_gap_count(true, true), 3.);
+        assert_eq!(crate::blame_ui::blame_gutter_gap_count(true, false), 2.);
+        assert_eq!(crate::blame_ui::blame_gutter_gap_count(false, true), 2.);
+        assert_eq!(crate::blame_ui::blame_gutter_gap_count(false, false), 1.);
+    }
 }

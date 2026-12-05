@@ -8657,7 +8657,7 @@ fn version_control_page() -> SettingsPage {
         ]
     }
 
-    fn git_blame_view_section() -> [SettingsPageItem; 3] {
+    fn git_blame_view_section() -> [SettingsPageItem; 4] {
         [
             SettingsPageItem::SectionHeader("Git Blame View"),
             SettingsPageItem::SettingItem(SettingItem {
@@ -8674,6 +8674,25 @@ fn version_control_page() -> SettingsPage {
                             .blame
                             .get_or_insert_default()
                             .date_style = value
+                    },
+                }),
+                metadata: None,
+                files: USER,
+            }),
+            SettingsPageItem::SettingItem(SettingItem {
+                title: "Show Commit SHA",
+                description: "Show the short commit SHA in the blame gutter.",
+                field: Box::new(SettingField {
+                    organization_override: None,
+                    json_path: Some("git.blame.show_sha"),
+                    pick: |content| content.git.as_ref()?.blame.as_ref()?.show_sha.as_ref(),
+                    write: |content, value, _| {
+                        content
+                            .git
+                            .get_or_insert_default()
+                            .blame
+                            .get_or_insert_default()
+                            .show_sha = value
                     },
                 }),
                 metadata: None,

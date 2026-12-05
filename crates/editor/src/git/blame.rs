@@ -111,6 +111,10 @@ pub const MAX_RELATIVE_TIMESTAMP: &str = "2 years, 11 months ago";
 pub trait BlameRenderer {
     fn max_author_length(&self) -> usize;
 
+    fn max_sha_length(&self, _: &App) -> usize {
+        ::git::SHORT_SHA_LENGTH
+    }
+
     fn max_timestamp_width(&self, _: &App) -> usize {
         MAX_RELATIVE_TIMESTAMP.len()
     }

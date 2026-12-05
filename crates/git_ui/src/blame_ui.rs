@@ -148,6 +148,14 @@ impl BlameRenderer for GitBlameRenderer {
         GIT_BLAME_MAX_AUTHOR_CHARS_DISPLAYED
     }
 
+    fn max_sha_length(&self, cx: &App) -> usize {
+        if ProjectSettings::get_global(cx).git.blame.show_sha {
+            git::SHORT_SHA_LENGTH
+        } else {
+            0
+        }
+    }
+
     fn max_timestamp_width(&self, cx: &App) -> usize {
         if ProjectSettings::get_global(cx).git.blame.date_style == settings::GitDateStyle::Relative
         {
@@ -161,8 +169,9 @@ impl BlameRenderer for GitBlameRenderer {
     }
 
     fn blame_entry_non_text_width(&self, window: &Window, cx: &App) -> Pixels {
-        let show_avatar = ProjectSettings::get_global(cx).git.blame.show_avatar;
-        let gap_count = if show_avatar { 3. } else { 2. };
+        let blame_settings = &ProjectSettings::get_global(cx).git.blame;
+        let show_avatar = blame_settings.show_avatar;
+        let gap_count = blame_gutter_gap_count(blame_settings.show_sha, show_avatar);
         let width = GIT_BLAME_GUTTER_MARGIN.to_pixels(window.rem_size())
             + GIT_BLAME_GUTTER_GAP.to_pixels(window.rem_size()) * gap_count;
 
@@ -193,6 +202,7 @@ impl BlameRenderer for GitBlameRenderer {
             cx,
         );
         let short_commit_id = blame_entry.sha.display_short();
+        let show_sha = ProjectSettings::get_global(cx).git.blame.show_sha;
         let author_name = blame_entry.author.as_deref().unwrap_or("<no name>");
         let name = util::truncate_and_trailoff(author_name, GIT_BLAME_MAX_AUTHOR_CHARS_DISPLAYED);
         let is_highlighted = editor
@@ -240,7 +250,9 @@ impl BlameRenderer for GitBlameRenderer {
                         .child(
                             h_flex()
                                 .gap_2()
-                                .child(div().text_color(sha_color).child(short_commit_id))
+                                .when(show_sha, |this| {
+                                    this.child(div().text_color(sha_color).child(short_commit_id))
+                                })
                                 .children(avatar)
                                 .child(name),
                         )
@@ -580,6 +592,12 @@ impl BlameRenderer for GitBlameRenderer {
     ) {
         open_buffer_blame_at_revision(repository, workspace, path, revision, window, cx);
     }
+}
+
+/// One gap between the author group and the timestamp, plus one between each
+/// of the SHA, avatar and author name that are shown.
+pub(crate) fn blame_gutter_gap_count(show_sha: bool, show_avatar: bool) -> f32 {
+    1. + show_sha as u8 as f32 + show_avatar as u8 as f32
 }
 
 fn deploy_blame_entry_context_menu(

@@ -615,6 +615,10 @@ pub struct BlameSettings {
     ///
     /// Default: true
     pub show_avatar: bool,
+    /// Whether to show the short commit SHA.
+    ///
+    /// Default: true
+    pub show_sha: bool,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -785,6 +789,7 @@ impl Settings for ProjectSettings {
                 BlameSettings {
                     date_style: blame.date_style.unwrap(),
                     show_avatar: blame.show_avatar.unwrap(),
+                    show_sha: blame.show_sha.unwrap(),
                 }
             },
             branch_picker: {
