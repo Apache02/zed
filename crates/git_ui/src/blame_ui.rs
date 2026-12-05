@@ -10,14 +10,14 @@ use crate::{
 use anyhow::Context as _;
 use editor::{BlameRenderer, Editor, GitBlame, MultiBuffer, hover_markdown_style};
 use git::{
-    Oid,
+    Blame, Oid,
     blame::BlameEntry,
     commit::ParsedCommitMessage,
     repository::{CommitSummary, RepoPath},
 };
 use gpui::{
-    ClipboardItem, Entity, Hsla, MouseButton, Pixels, Rems, ScrollHandle, Subscription, TextStyle,
-    TextStyleRefinement, UnderlineStyle, WeakEntity, prelude::*,
+    Action as _, ClipboardItem, Entity, Hsla, MouseButton, Pixels, Rems, ScrollHandle,
+    Subscription, TextStyle, TextStyleRefinement, UnderlineStyle, WeakEntity, prelude::*,
 };
 use markdown::{Markdown, MarkdownElement};
 use project::{
@@ -29,7 +29,7 @@ use std::sync::Arc;
 use theme_settings::ThemeSettings;
 use time::OffsetDateTime;
 use ui::{ContextMenu, CopyButton, Divider, prelude::*, tooltip_container};
-use util::paths::PathStyle;
+use util::{ResultExt as _, paths::PathStyle};
 use workspace::{Workspace, notifications::NotifyTaskExt as _};
 
 const GIT_BLAME_MAX_AUTHOR_CHARS_DISPLAYED: usize = 20;
@@ -596,6 +596,7 @@ fn deploy_blame_entry_context_menu(
         .read(cx)
         .blame()
         .and_then(|blame| blame.read(cx).highlighted_sha());
+    let weak_editor = editor.downgrade();
     let context_menu = ContextMenu::build(window, cx, move |menu, _, _| {
         let sha = format!("{}", blame_entry.sha);
         let blame_revision = blame_entry.revision_target(highlighted_sha);
@@ -641,6 +642,15 @@ fn deploy_blame_entry_context_menu(
                         cx,
                     );
                 })
+            })
+            .separator()
+            .entry("Close Git Blame", Some(Blame.boxed_clone()), {
+                let weak_editor = weak_editor.clone();
+                move |window, cx| {
+                    weak_editor
+                        .update(cx, |editor, cx| editor.toggle_git_blame(&Blame, window, cx))
+                        .log_err();
+                }
             })
     });
 
