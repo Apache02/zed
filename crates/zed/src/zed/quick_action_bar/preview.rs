@@ -1,9 +1,13 @@
 use editor::{Editor, MultiBuffer};
 use gpui::{AnyElement, Entity, Modifiers};
 use markdown_preview::markdown_preview_view::MarkdownPreviewView;
+use svg_preview::svg_file_view::{SvgFileView, SvgViewMode};
 use svg_preview::svg_preview_view::SvgPreviewView;
 use tabular_data_preview::TabularDataPreviewPane;
-use ui::{Tooltip, prelude::*, text_for_keystroke};
+use ui::{
+    ToggleButtonGroup, ToggleButtonGroupSize, ToggleButtonGroupStyle, ToggleButtonSimple, Tooltip,
+    prelude::*, text_for_keystroke,
+};
 
 use super::QuickActionBar;
 
@@ -19,6 +23,9 @@ impl QuickActionBar {
         // workspace's focused item, so each pane's button reflects and
         // targets the content of the pane it belongs to.
         let active_item = self.active_item.as_ref()?;
+        if let Some(svg_file_view) = self.active_svg_file_view() {
+            return Some(render_svg_view_mode_switcher(svg_file_view, cx));
+        }
         let editor = active_item.act_as::<Editor>(cx);
 
         let preview_target = if let Some(editor) = &editor
@@ -131,4 +138,35 @@ impl QuickActionBar {
 
         Some(button.into_any_element())
     }
+}
+
+fn render_svg_view_mode_switcher(svg_file_view: Entity<SvgFileView>, cx: &App) -> AnyElement {
+    const MODES: [(SvgViewMode, &str, &dyn gpui::Action); 3] = [
+        (SvgViewMode::Text, "Text", &svg_preview::ShowText),
+        (SvgViewMode::Split, "Split", &svg_preview::ShowSplit),
+        (
+            SvgViewMode::Rendered,
+            "Rendered",
+            &svg_preview::ShowRendered,
+        ),
+    ];
+    let current_mode = svg_file_view.read(cx).mode();
+    let selected_index = MODES
+        .iter()
+        .position(|(mode, _, _)| *mode == current_mode)
+        .unwrap_or_default();
+
+    let buttons = MODES.map(|(mode, label, action)| {
+        let svg_file_view = svg_file_view.clone();
+        ToggleButtonSimple::new(label, move |_, window, cx| {
+            svg_file_view.update(cx, |view, cx| view.set_mode(mode, window, cx));
+        })
+        .tooltip(move |_window, cx| Tooltip::for_action(label, action, cx))
+    });
+
+    ToggleButtonGroup::single_row("svg-view-mode", buttons)
+        .style(ToggleButtonGroupStyle::Outlined)
+        .size(ToggleButtonGroupSize::Default)
+        .selected_index(selected_index)
+        .into_any_element()
 }
