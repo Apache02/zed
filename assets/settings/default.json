@@ -887,6 +887,8 @@
   // Can be a combination of "left", "right" and "bottom".
   "resize_all_panels_in_dock": ["left"],
   "project_panel": {
+    // Whether to show a toolbar above the file tree with buttons to
+    // expand all folders, collapse all folders, and reveal the active file.
     "show_toolbar": false,
     // Whether to show the project panel button in the status bar
     "button": true,

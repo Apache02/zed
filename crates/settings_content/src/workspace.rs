@@ -819,6 +819,10 @@ pub struct ProjectPanelAutoOpenSettings {
 #[with_fallible_options]
 #[derive(Clone, PartialEq, Default, Serialize, Deserialize, JsonSchema, MergeFrom, Debug)]
 pub struct ProjectPanelSettingsContent {
+    /// Whether to show a toolbar above the file tree with buttons to expand all folders,
+    /// collapse all folders, and reveal the active file.
+    ///
+    /// Default: false
     pub show_toolbar: Option<bool>,
     /// Whether to show the project panel button in the status bar.
     ///
