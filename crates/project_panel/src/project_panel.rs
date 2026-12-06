@@ -8229,47 +8229,50 @@ impl Render for ProjectPanel {
                 .id("project-panel-wrapper")
                 .size_full()
                 .when(show_toolbar, |panel| {
+                    let expand_all_button =
+                        IconButton::new("expand-all-folders", IconName::SquarePlus)
+                            .tooltip(Tooltip::text("Expand All Folders"))
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.expand_all_entries(&ExpandAllEntries, window, cx);
+                            }));
+                    let collapse_all_button =
+                        IconButton::new("collapse-all-folders", IconName::SquareMinus)
+                            .tooltip(Tooltip::text("Collapse All Folders"))
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.collapse_all_entries(&CollapseAllEntries, window, cx);
+                            }));
+                    let reveal_active_file_button =
+                        IconButton::new("reveal-active-file", IconName::Crosshair)
+                            .tooltip(Tooltip::text("Reveal Active File"))
+                            .disabled(active_entry_id.is_none())
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                if let Some(entry_id) = active_entry_id {
+                                    this.reveal_entry(
+                                        this.project.clone(),
+                                        entry_id,
+                                        false,
+                                        window,
+                                        cx,
+                                    )
+                                    .notify_app_err(cx);
+                                }
+                            }));
                     panel.child(
                         h_flex()
                             .w_full()
                             .flex_none()
-                            .justify_end()
-                            .gap_1()
+                            .justify_between()
                             .px_2()
                             .py_1()
                             .border_b_1()
                             .border_color(cx.theme().colors().border)
                             .child(
-                                IconButton::new("expand-all-folders", IconName::SquarePlus)
-                                    .tooltip(Tooltip::text("Expand All Folders"))
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.expand_all_entries(&ExpandAllEntries, window, cx);
-                                    })),
+                                h_flex()
+                                    .gap_1()
+                                    .child(expand_all_button)
+                                    .child(collapse_all_button),
                             )
-                            .child(
-                                IconButton::new("collapse-all-folders", IconName::SquareMinus)
-                                    .tooltip(Tooltip::text("Collapse All Folders"))
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.collapse_all_entries(&CollapseAllEntries, window, cx);
-                                    })),
-                            )
-                            .child(
-                                IconButton::new("reveal-active-file", IconName::Crosshair)
-                                    .tooltip(Tooltip::text("Reveal Active File"))
-                                    .disabled(active_entry_id.is_none())
-                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                        if let Some(entry_id) = active_entry_id {
-                                            this.reveal_entry(
-                                                this.project.clone(),
-                                                entry_id,
-                                                false,
-                                                window,
-                                                cx,
-                                            )
-                                            .notify_app_err(cx);
-                                        }
-                                    })),
-                            ),
+                            .child(reveal_active_file_button),
                     )
                 })
                 .child(div().flex_1().min_h_0().w_full().child(file_tree))
