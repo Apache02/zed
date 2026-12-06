@@ -861,6 +861,7 @@ impl VsCodeSettings {
             dock: None,
             drag_and_drop: None,
             entry_spacing: None,
+            navigation_mode: None,
             file_icons: None,
             folder_indicator: None,
             git_status: self.read_bool("git.decorations.enabled"),

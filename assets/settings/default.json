@@ -902,6 +902,13 @@
     "dock": "right",
     // Spacing between worktree entries in the project panel. Can be 'comfortable' or 'standard'.
     "entry_spacing": "comfortable",
+    // How the mouse and the keyboard select and open entries in the project panel.
+    // Can be 'default' or 'alternative'. With 'alternative', the panel never opens
+    // preview tabs: a click only moves the cursor, a double click or Enter opens
+    // a file or expands or collapses a folder, a click on a folder's chevron
+    // expands or collapses it, left collapses a folder or moves to the parent
+    // folder, and right expands a folder or moves into it.
+    "navigation_mode": "default",
     // Whether to show file icons in the project panel.
     "file_icons": true,
     // What to show for directories in the project panel.

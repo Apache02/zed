@@ -43,8 +43,8 @@ use rayon::slice::ParallelSliceMut;
 use schemars::JsonSchema;
 use serde::Deserialize;
 use settings::{
-    DockSide, ProjectPanelEntrySpacing, Settings, SettingsStore, ShowDiagnostics, ShowIndentGuides,
-    update_settings_file,
+    DockSide, ProjectPanelEntrySpacing, ProjectPanelNavigationMode, Settings, SettingsStore,
+    ShowDiagnostics, ShowIndentGuides, update_settings_file,
 };
 use smallvec::SmallVec;
 use std::{
@@ -1524,6 +1524,22 @@ impl ProjectPanel {
                 };
 
                 match expanded_dir_ids.binary_search(&entry_id) {
+                    Ok(_) if Self::alternative_navigation(cx) => {
+                        let directory = SelectedEntry {
+                            worktree_id,
+                            entry_id,
+                        };
+                        let directory_path = entry.path.clone();
+                        self.select_next(&SelectNext, window, cx);
+                        let moved_into_directory =
+                            self.selected_entry(cx).is_some_and(|(_, selected)| {
+                                selected.path.starts_with(&directory_path)
+                                    && selected.path != directory_path
+                            });
+                        if !moved_into_directory {
+                            self.selection = Some(directory);
+                        }
+                    }
                     Ok(_) => self.select_next(&SelectNext, window, cx),
                     Err(ix) => {
                         self.project.update(cx, |project, cx| {
@@ -1548,6 +1564,19 @@ impl ProjectPanel {
         let Some((worktree, entry)) = self.selected_entry_handle(cx) else {
             return;
         };
+        if Self::alternative_navigation(cx) {
+            let worktree_id = worktree.read(cx).id();
+            let is_expanded_directory = entry.is_dir()
+                && self
+                    .state
+                    .expanded_dir_ids
+                    .get(&worktree_id)
+                    .is_some_and(|expanded| expanded.binary_search(&entry.id).is_ok());
+            if !is_expanded_directory {
+                self.select_parent(&SelectParent, window, cx);
+                return;
+            }
+        }
         self.collapse_entry(entry.clone(), worktree, window, cx)
     }
 
@@ -1983,8 +2012,9 @@ impl ProjectPanel {
     }
 
     fn open(&mut self, _: &Open, window: &mut Window, cx: &mut Context<Self>) {
-        let preview_tabs_enabled =
-            PreviewTabsSettings::get_global(cx).enable_preview_from_project_panel;
+        let preview_tabs_enabled = PreviewTabsSettings::get_global(cx)
+            .enable_preview_from_project_panel
+            && !Self::alternative_navigation(cx);
         self.open_internal(
             preview_tabs_enabled,
             !preview_tabs_enabled,
@@ -2449,6 +2479,76 @@ impl ProjectPanel {
             focus_opened_item,
             allow_preview,
         });
+    }
+
+    fn alternative_navigation(cx: &App) -> bool {
+        ProjectPanelSettings::get_global(cx).navigation_mode
+            == ProjectPanelNavigationMode::Alternative
+    }
+
+    // With alternative navigation the cursor (the selection) moves without
+    // opening anything, so the marked background is left to show the file open
+    // in the active tab, unless several entries were marked on purpose.
+    fn mark_only_active_entry(&mut self, cx: &App) {
+        self.marked_entries.clear();
+        let project = self.project.read(cx);
+        if let Some(entry_id) = project.active_entry()
+            && let Some(worktree) = project.worktree_for_entry(entry_id, cx)
+        {
+            self.marked_entries.push(SelectedEntry {
+                worktree_id: worktree.read(cx).id(),
+                entry_id,
+            });
+        }
+    }
+
+    fn select_entry_on_click(&mut self, selection: SelectedEntry, cx: &mut Context<Self>) {
+        self.selection = Some(selection);
+        self.mark_only_active_entry(cx);
+        cx.notify();
+    }
+
+    // A ctrl-click starts a multi-selection from the cursor, so that clicking
+    // the first file and ctrl-clicking the second marks exactly those two,
+    // not the file open in the active tab as well.
+    fn toggle_mark_on_click(&mut self, clicked: SelectedEntry, cx: &mut Context<Self>) {
+        let cursor = self.selection;
+        self.selection = Some(clicked);
+        if Self::alternative_navigation(cx)
+            && let Some(cursor) = cursor
+            && !self.marked_entries.contains(&cursor)
+        {
+            self.marked_entries.clear();
+            self.marked_entries.push(cursor);
+            if cursor != clicked {
+                self.marked_entries.push(clicked);
+            }
+            cx.notify();
+            return;
+        }
+        if let Some(position) = self.marked_entries.iter().position(|e| *e == clicked) {
+            self.marked_entries.remove(position);
+        } else {
+            self.marked_entries.push(clicked);
+        }
+        cx.notify();
+    }
+
+    // Moving the cursor without shift ends a multi-selection.
+    fn ending_multi_selection<A: 'static>(
+        handler: fn(&mut Self, &A, &mut Window, &mut Context<Self>),
+    ) -> impl Fn(&mut Self, &A, &mut Window, &mut Context<Self>) + 'static {
+        move |this, action, window, cx| {
+            handler(this, action, window, cx);
+            if Self::alternative_navigation(cx)
+                && !window.modifiers().shift
+                && this.state.edit_state.is_none()
+                && this.marked_entries.len() > 1
+            {
+                this.mark_only_active_entry(cx);
+                cx.notify();
+            }
+        }
     }
 
     fn split_entry(
@@ -6160,6 +6260,7 @@ impl ProjectPanel {
         let sticky_index = details.sticky.as_ref().map(|this| this.sticky_index);
         let settings = ProjectPanelSettings::get_global(cx);
         let show_editor = details.is_editing && !details.is_processing;
+        let alternative_navigation = Self::alternative_navigation(cx);
 
         let selection = SelectedEntry {
             worktree_id: details.worktree_id,
@@ -6608,19 +6709,12 @@ impl ProjectPanel {
                         if event.click_count() > 1 {
                             project_panel.split_entry(entry_id, false, None, cx);
                         } else {
-                            project_panel.selection = Some(selection);
-                            if let Some(position) = project_panel
-                                .marked_entries
-                                .iter()
-                                .position(|e| *e == selection)
-                            {
-                                project_panel.marked_entries.remove(position);
-                            } else {
-                                project_panel.marked_entries.push(selection);
-                            }
+                            project_panel.toggle_mark_on_click(selection, cx);
                         }
                     } else if kind.is_dir() {
-                        project_panel.marked_entries.clear();
+                        if !alternative_navigation {
+                            project_panel.marked_entries.clear();
+                        }
                         if is_sticky
                             && let Some((_, _, index)) =
                                 project_panel.index_for_entry(entry_id, worktree_id)
@@ -6645,10 +6739,18 @@ impl ProjectPanel {
                             });
                             return;
                         }
-                        if event.modifiers().alt {
+                        if alternative_navigation && event.click_count() == 1 {
+                            project_panel.select_entry_on_click(selection, cx);
+                        } else if event.modifiers().alt {
                             project_panel.toggle_expand_all(entry_id, window, cx);
                         } else {
                             project_panel.toggle_expanded(entry_id, window, cx);
+                        }
+                    } else if alternative_navigation {
+                        if event.click_count() == 1 {
+                            project_panel.select_entry_on_click(selection, cx);
+                        } else {
+                            project_panel.open_entry(entry_id, true, false, cx);
                         }
                     } else {
                         let preview_tabs_enabled =
@@ -6806,6 +6908,30 @@ impl ProjectPanel {
                                     .color(Color::Muted)
                                     .into_any_element(),
                             });
+                        let chevron = chevron.map(|chevron| {
+                            if !alternative_navigation {
+                                return chevron;
+                            }
+                            div()
+                                .id("entry-chevron")
+                                .debug_selector(|| format!("project_panel_chevron_{file_name}"))
+                                .child(chevron)
+                                .on_click(cx.listener(
+                                    move |this, event: &gpui::ClickEvent, window, cx| {
+                                        if event.is_right_click() {
+                                            return;
+                                        }
+                                        this.mouse_down = false;
+                                        cx.stop_propagation();
+                                        if event.modifiers().alt {
+                                            this.toggle_expand_all(entry_id, window, cx);
+                                        } else {
+                                            this.toggle_expanded(entry_id, window, cx);
+                                        }
+                                    },
+                                ))
+                                .into_any_element()
+                        });
 
                         match (chevron, icon_slot) {
                             (Some(chevron), Some(icon_slot)) => {
@@ -7296,6 +7422,9 @@ impl ProjectPanel {
         };
 
         dispatch_context.add(identifier);
+        if Self::alternative_navigation(cx) {
+            dispatch_context.add("alternative_navigation");
+        }
         // Only the highest-priority binding for a key is displayed. Scoping a key like
         // Space to files keeps it showing as the shortcut for its other action on folders.
         if self.quick_look_entry(window, cx).is_some() {
@@ -7736,19 +7865,19 @@ impl Render for ProjectPanel {
                 .on_action(cx.listener(Self::scroll_cursor_center))
                 .on_action(cx.listener(Self::scroll_cursor_top))
                 .on_action(cx.listener(Self::scroll_cursor_bottom))
-                .on_action(cx.listener(Self::select_next))
-                .on_action(cx.listener(Self::select_previous))
-                .on_action(cx.listener(Self::select_first))
-                .on_action(cx.listener(Self::select_last))
-                .on_action(cx.listener(Self::select_parent))
-                .on_action(cx.listener(Self::select_next_git_entry))
-                .on_action(cx.listener(Self::select_prev_git_entry))
-                .on_action(cx.listener(Self::select_next_diagnostic))
-                .on_action(cx.listener(Self::select_prev_diagnostic))
-                .on_action(cx.listener(Self::select_next_directory))
-                .on_action(cx.listener(Self::select_prev_directory))
-                .on_action(cx.listener(Self::expand_selected_entry))
-                .on_action(cx.listener(Self::collapse_selected_entry))
+                .on_action(cx.listener(Self::ending_multi_selection(Self::select_next)))
+                .on_action(cx.listener(Self::ending_multi_selection(Self::select_previous)))
+                .on_action(cx.listener(Self::ending_multi_selection(Self::select_first)))
+                .on_action(cx.listener(Self::ending_multi_selection(Self::select_last)))
+                .on_action(cx.listener(Self::ending_multi_selection(Self::select_parent)))
+                .on_action(cx.listener(Self::ending_multi_selection(Self::select_next_git_entry)))
+                .on_action(cx.listener(Self::ending_multi_selection(Self::select_prev_git_entry)))
+                .on_action(cx.listener(Self::ending_multi_selection(Self::select_next_diagnostic)))
+                .on_action(cx.listener(Self::ending_multi_selection(Self::select_prev_diagnostic)))
+                .on_action(cx.listener(Self::ending_multi_selection(Self::select_next_directory)))
+                .on_action(cx.listener(Self::ending_multi_selection(Self::select_prev_directory)))
+                .on_action(cx.listener(Self::ending_multi_selection(Self::expand_selected_entry)))
+                .on_action(cx.listener(Self::ending_multi_selection(Self::collapse_selected_entry)))
                 .on_action(cx.listener(Self::collapse_all_entries))
                 .on_action(cx.listener(Self::expand_all_entries))
                 .on_action(cx.listener(Self::collapse_selected_entry_and_children))
