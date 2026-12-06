@@ -744,14 +744,15 @@ fn deploy_blame_entry_context_menu(
                 })
             })
             .separator()
-            .entry("Close Git Blame", Some(Blame.boxed_clone()), {
-                let weak_editor = weak_editor.clone();
+            .entry(
+                "Close Git Blame",
+                Some(Blame.boxed_clone()),
                 move |window, cx| {
                     weak_editor
                         .update(cx, |editor, cx| editor.toggle_git_blame(&Blame, window, cx))
                         .log_err();
-                }
-            })
+                },
+            )
     });
 
     editor.update(cx, move |editor, cx| {
