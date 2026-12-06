@@ -846,6 +846,10 @@ pub struct ProjectPanelSettingsContent {
     ///
     /// Default: comfortable
     pub entry_spacing: Option<ProjectPanelEntrySpacing>,
+    /// How the mouse and the keyboard select and open entries in the project panel.
+    ///
+    /// Default: default
+    pub navigation_mode: Option<ProjectPanelNavigationMode>,
     /// Whether to show file icons in the project panel.
     ///
     /// Default: true
@@ -973,6 +977,34 @@ pub enum ProjectPanelEntrySpacing {
     Comfortable,
     /// The standard spacing of entries.
     Standard,
+}
+
+#[derive(
+    Copy,
+    Clone,
+    Debug,
+    Default,
+    Serialize,
+    Deserialize,
+    JsonSchema,
+    MergeFrom,
+    PartialEq,
+    Eq,
+    strum::VariantArray,
+    strum::VariantNames,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum ProjectPanelNavigationMode {
+    /// A click opens a file, in a preview tab if those are enabled, and
+    /// expands or collapses a folder.
+    #[default]
+    Default,
+    /// The project panel never opens preview tabs. A click only moves the
+    /// cursor; a double click or Enter opens a file or expands or collapses a
+    /// folder; a click on a folder's chevron expands or collapses it. Left
+    /// collapses a folder or moves to the parent folder; right expands a
+    /// folder or moves into it.
+    Alternative,
 }
 
 #[derive(

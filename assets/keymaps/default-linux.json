@@ -1058,6 +1058,12 @@
     },
   },
   {
+    "context": "ProjectPanel && alternative_navigation && not_editing",
+    "bindings": {
+      "enter": "project_panel::OpenPermanent",
+    },
+  },
+  {
     "context": "GitPanel",
     "bindings": {
       "ctrl-1": "git_panel::ActivateChangesTab",
