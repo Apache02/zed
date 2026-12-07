@@ -1,48 +1,55 @@
-# Zed
+# Zed (personal fork)
 
-[![Zed](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/zed-industries/zed/main/assets/badge/v0.json)](https://zed.dev)
-[![CI](https://github.com/zed-industries/zed/actions/workflows/run_tests.yml/badge.svg)](https://github.com/zed-industries/zed/actions/workflows/run_tests.yml)
+> **This is an unofficial, personal fork of [Zed](https://github.com/zed-industries/zed)**
+> (the original project, referred to below as "upstream").
+> It is not affiliated with or endorsed by Zed Industries, Inc.
+> If you want Zed, use the [official releases](https://zed.dev/download).
 
-Welcome to Zed, a high-performance, multiplayer code editor from the creators of [Atom](https://github.com/atom/atom) and [Tree-sitter](https://github.com/tree-sitter/tree-sitter).
+I moved to Zed from JetBrains IDEs and keep this fork to add the workflows I miss.
+Some of them the upstream maintainers have declined, or not prioritised, and I'd rather
+not wait. The changes are written with the help of an AI agent and tested by me,
+not reviewed line by line, so they don't meet upstream's contribution requirements.
 
----
+## What to expect
 
-### Installation
+- **Built for one person.** The fork exists for my daily use. There is no support,
+  no roadmap, no release schedule, and no promise that anything works on your machine.
+- **Pull requests and issues are not being accepted.** Feel free to fork it yourself,
+  or take any idea or commit and propose it to the original project. It is all GPL.
+- **Stays close to the original.** The `upstream-sync` branch is an exact copy of
+  the official `zed-industries/zed` `main` branch, and `main` here is that plus
+  my changes. I only build and test on Linux.
 
-On macOS, Linux, and Windows you can [download Zed directly](https://zed.dev/download) or install Zed via your local package manager ([macOS](https://zed.dev/docs/installation#macos)/[Linux](https://zed.dev/docs/linux#installing-via-a-package-manager)/[Windows](https://zed.dev/docs/windows#package-managers)).
+## What differs from the original
 
-Other platforms are not yet available:
+Mostly the git blame gutter, SVG and Markdown preview, and the project panel.
+The full list, with settings and credits to the original authors, is in
+[FORK_CHANGES.md](./FORK_CHANGES.md).
 
-- Web ([tracking discussion](https://github.com/zed-industries/zed/discussions/26195))
+## Installing
 
-### Developing Zed
+`main` is built automatically at night for x86_64 Linux, on Ubuntu 24.04, so it
+needs glibc 2.39 or newer. Only the two most recent builds are kept, as the
+`latest` and `prev` [releases](https://github.com/Apache02/zed/releases).
 
-- [Building Zed for macOS](./docs/src/development/macos.md)
-- [Building Zed for Linux](./docs/src/development/linux.md)
-- [Building Zed for Windows](./docs/src/development/windows.md)
+```sh
+script/install-fork        # the latest build
+script/install-fork prev   # go back to the one before it
+```
 
-### Contributing
+This installs into `~/.local`, replacing `~/.local/bin/zed`.
 
-See [CONTRIBUTING.md](./CONTRIBUTING.md) for ways you can contribute to Zed.
+## Building
 
-Also... we're hiring! Check out our [jobs](https://zed.dev/jobs) page for open roles.
+Same as the original, see [Building Zed for Linux](./docs/src/development/linux.md):
 
-### Licensing
+```sh
+cargo build -p zed -p cli
+target/debug/zed
+```
 
-Zed source code is licensed primarily under GPL-3.0-or-later, with Apache-2.0 components where marked.
+## Licensing
 
-License information for third party dependencies must be correctly provided for CI to pass.
-
-We use [`cargo-about`](https://github.com/EmbarkStudios/cargo-about) to automatically comply with open source licenses. If CI is failing, check the following:
-
-- Is it showing a `no license specified` error for a crate you've created? If so, add `publish = false` under `[package]` in your crate's Cargo.toml.
-- Is the error `failed to satisfy license requirements` for a dependency? If so, first determine what license the project has and whether this system is sufficient to comply with this license's requirements. If you're unsure, ask a lawyer. Once you've verified that this system is acceptable add the license's SPDX identifier to the `accepted` array in `script/licenses/zed-licenses.toml`.
-- Is `cargo-about` unable to find the license for a dependency? If so, add a clarification field at the end of `script/licenses/zed-licenses.toml`, as specified in the [cargo-about book](https://embarkstudios.github.io/cargo-about/cli/generate/config.html#crate-configuration).
-
-## Sponsorship
-
-Zed is developed by **Zed Industries, Inc.**, a for-profit company.
-
-If you’d like to financially support the project, you can do so via GitHub Sponsors.
-Sponsorships go directly to Zed Industries and are used as general company revenue.
-There are no perks or entitlements associated with sponsorship.
+Zed's source is licensed primarily under GPL-3.0-or-later, with Apache-2.0
+components where marked (see `LICENSE-GPL`, `LICENSE-APACHE`). My changes are
+under the same terms. All credit for Zed belongs to Zed Industries and its contributors.

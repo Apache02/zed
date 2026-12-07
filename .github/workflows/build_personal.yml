@@ -1,0 +1,73 @@
+name: build_personal
+on:
+  schedule:
+  # 04:17 in Kyiv in winter, 05:17 in summer. Off the full hour, when GitHub delays scheduled runs the most.
+  - cron: '17 2 * * *'
+  workflow_dispatch: {}
+permissions:
+  contents: write
+concurrency:
+  group: build_personal
+env:
+  CARGO_TERM_COLOR: always
+  GH_TOKEN: ${{ github.token }}
+  GH_REPO: ${{ github.repository }}
+defaults:
+  run:
+    shell: bash
+jobs:
+  check_for_changes:
+    if: github.repository == 'Apache02/zed' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    outputs:
+      build: ${{ steps.compare.outputs.build }}
+    steps:
+    - id: compare
+      run: |
+        published=$(git ls-remote "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" refs/tags/latest | cut -f1)
+        if [[ "$GITHUB_EVENT_NAME" == schedule && "$published" == "$GITHUB_SHA" ]]; then
+            echo "build=false" >> "$GITHUB_OUTPUT"
+        else
+            echo "build=true" >> "$GITHUB_OUTPUT"
+        fi
+  build_linux_x86_64:
+    needs: check_for_changes
+    if: needs.check_for_changes.outputs.build == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 350
+    env:
+      CC: clang-18
+      CXX: clang++-18
+      LLD: /usr/bin/ld.lld-18
+      CARGO_INCREMENTAL: 0
+      # The runner's disk is too small for a release build with debug info.
+      CARGO_PROFILE_RELEASE_DEBUG: 'false'
+      ALLOW_MISSING_LICENSES: 1
+    steps:
+    - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd
+    - name: Free disk space
+      run: |
+        sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
+        df -h /
+    - run: ./script/linux
+    - run: ./script/download-wasi-sdk
+    - run: ./script/bundle-linux --skip-sentry
+    - name: Publish as latest, keeping the previous build as prev
+      run: |
+        archive=target/release/zed-linux-x86_64.tar.gz
+        if gh release view latest > /dev/null 2>&1; then
+            published=$(git ls-remote origin refs/tags/latest | cut -f1)
+            # A rebuild of the same commit must not push the older build out of prev.
+            if [[ "$published" != "$GITHUB_SHA" ]]; then
+                gh release download latest --dir previous
+                if gh release view prev > /dev/null 2>&1; then
+                    gh release delete prev --yes --cleanup-tag
+                fi
+                gh release create prev previous/* --target "$published" --title prev --notes "Built from $published" --latest=false
+            fi
+            gh release delete latest --yes --cleanup-tag
+        fi
+        gh release create latest "$archive" --target "$GITHUB_SHA" --title latest --notes "Built from $GITHUB_SHA"
+    - name: Show remaining disk space
+      if: always()
+      run: df -h /

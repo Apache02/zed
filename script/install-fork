@@ -1,0 +1,20 @@
+#!/usr/bin/env sh
+set -eu
+
+release="${1:-latest}"
+case "$release" in
+    latest | prev) ;;
+    *)
+        echo "Usage: ${0##*/} [latest|prev]" >&2
+        exit 1
+        ;;
+esac
+
+temporary_directory="$(mktemp -d)"
+trap 'rm -rf "$temporary_directory"' EXIT
+archive="$temporary_directory/zed-linux-x86_64.tar.gz"
+
+curl -fL -o "$archive" "https://github.com/Apache02/zed/releases/download/$release/zed-linux-x86_64.tar.gz"
+
+# The channel must match crates/zed/RELEASE_CHANNEL, which the nightly build leaves unchanged.
+ZED_CHANNEL=dev ZED_BUNDLE_PATH="$archive" sh "$(dirname "$0")/install.sh"

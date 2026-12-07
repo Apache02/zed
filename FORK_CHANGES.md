@@ -1,0 +1,43 @@
+# Changes compared to upstream
+
+What this fork does differently from [zed-industries/zed](https://github.com/zed-industries/zed).
+When a change is added, altered or dropped (for example because upstream now has it),
+update this file in the same branch. The exact commits are in `git log upstream-sync..main`.
+
+## Git blame
+
+- Coloring of blame entries by commit age: `"git": { "blame": { "age_coloring": … } }`,
+  one of `"none"` (default), `"commit"`, `"heatmap"`, `"gradient"`.
+  - Based on [zed-industries/zed#61520](https://github.com/zed-industries/zed/pull/61520) by Ruslan Semagin.
+  - Added here: the `gradient` mode and the missing dropdown in the Settings UI.
+- The short commit SHA can be hidden: `"git": { "blame": { "show_sha": false } }`.
+- "Close Git Blame" in the context menu of the blame gutter.
+
+## SVG and Markdown files
+
+- They open in a single tab with Text, Split and Rendered modes, switched from the
+  quick action bar or with the `file_preview: show text`, `show split` and
+  `show rendered` actions.
+- SVG files start in Split mode. Markdown files start in Text mode, or in Rendered
+  mode when `open_markdown_files_in_preview` is on. New tabs then use the mode chosen last.
+- In Split mode the rendered Markdown follows the editor's scroll position.
+- The shared tab lives in the `file_preview` crate; `editor` and `workspace` have
+  small changes so that these tabs are restored after a restart.
+
+## Project panel
+
+- Optional toolbar to expand all, collapse all and reveal the active file:
+  `"project_panel": { "show_toolbar": true }`.
+  - Based on [zed-industries/zed#64487](https://github.com/zed-industries/zed/pull/64487)
+    by MikeLINGxZ, closed upstream without review.
+  - Added here: the buttons are split into a left and a right group.
+- Alternative navigation mode: `"project_panel": { "navigation_mode": "alternative" }`.
+  No preview tabs; a click only moves the cursor, a double click or Enter opens;
+  left and right collapse, expand and move through folders.
+
+## Repository
+
+- Own `README.md`.
+- Removed from `AGENTS.md` the rule that made agents add a notice to `README.md`.
+- Nightly Linux build published as the `latest` and `prev` releases
+  (`.github/workflows/build_personal.yml`), installed with `script/install-fork`.
