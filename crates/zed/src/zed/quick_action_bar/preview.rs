@@ -1,12 +1,14 @@
+use std::rc::Rc;
+
 use editor::{Editor, MultiBuffer};
+use file_preview::{FilePreviewHandle, ViewMode};
 use gpui::{AnyElement, Entity, Modifiers};
 use markdown_preview::markdown_preview_view::MarkdownPreviewView;
-use svg_preview::svg_file_view::{SvgFileView, SvgViewMode};
 use svg_preview::svg_preview_view::SvgPreviewView;
 use tabular_data_preview::TabularDataPreviewPane;
 use ui::{
-    ToggleButtonGroup, ToggleButtonGroupSize, ToggleButtonGroupStyle, ToggleButtonSimple, Tooltip,
-    prelude::*, text_for_keystroke,
+    ToggleButtonGroup, ToggleButtonGroupSize, ToggleButtonGroupStyle, ToggleButtonWithIcon,
+    Tooltip, prelude::*, text_for_keystroke,
 };
 
 use super::QuickActionBar;
@@ -23,8 +25,8 @@ impl QuickActionBar {
         // workspace's focused item, so each pane's button reflects and
         // targets the content of the pane it belongs to.
         let active_item = self.active_item.as_ref()?;
-        if let Some(svg_file_view) = self.active_svg_file_view() {
-            return Some(render_svg_view_mode_switcher(svg_file_view, cx));
+        if let Some(file_preview) = self.active_file_preview(cx) {
+            return Some(render_view_mode_switcher(file_preview, cx));
         }
         let editor = active_item.act_as::<Editor>(cx);
 
@@ -140,33 +142,45 @@ impl QuickActionBar {
     }
 }
 
-fn render_svg_view_mode_switcher(svg_file_view: Entity<SvgFileView>, cx: &App) -> AnyElement {
-    const MODES: [(SvgViewMode, &str, &dyn gpui::Action); 3] = [
-        (SvgViewMode::Text, "Text", &svg_preview::ShowText),
-        (SvgViewMode::Split, "Split", &svg_preview::ShowSplit),
+fn render_view_mode_switcher(file_preview: Rc<dyn FilePreviewHandle>, cx: &App) -> AnyElement {
+    const MODES: [(ViewMode, &str, IconName, &dyn gpui::Action); 3] = [
         (
-            SvgViewMode::Rendered,
+            ViewMode::Text,
+            "Text",
+            IconName::FileCode,
+            &file_preview::ShowText,
+        ),
+        (
+            ViewMode::Split,
+            "Split",
+            IconName::DiffSplit,
+            &file_preview::ShowSplit,
+        ),
+        (
+            ViewMode::Rendered,
             "Rendered",
-            &svg_preview::ShowRendered,
+            IconName::Eye,
+            &file_preview::ShowRendered,
         ),
     ];
-    let current_mode = svg_file_view.read(cx).mode();
+    let current_mode = file_preview.mode(cx);
     let selected_index = MODES
         .iter()
-        .position(|(mode, _, _)| *mode == current_mode)
+        .position(|(mode, _, _, _)| *mode == current_mode)
         .unwrap_or_default();
 
-    let buttons = MODES.map(|(mode, label, action)| {
-        let svg_file_view = svg_file_view.clone();
-        ToggleButtonSimple::new(label, move |_, window, cx| {
-            svg_file_view.update(cx, |view, cx| view.set_mode(mode, window, cx));
+    let buttons = MODES.map(|(mode, label, icon, action)| {
+        let file_preview = file_preview.clone();
+        ToggleButtonWithIcon::icon_only(label, icon, move |_, window, cx| {
+            file_preview.set_mode(mode, window, cx);
         })
         .tooltip(move |_window, cx| Tooltip::for_action(label, action, cx))
     });
 
-    ToggleButtonGroup::single_row("svg-view-mode", buttons)
+    ToggleButtonGroup::single_row("file-preview-view-mode", buttons)
         .style(ToggleButtonGroupStyle::Outlined)
         .size(ToggleButtonGroupSize::Default)
+        .auto_width()
         .selected_index(selected_index)
         .into_any_element()
 }

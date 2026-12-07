@@ -6422,6 +6422,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "file_preview"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "editor",
+ "gpui",
+ "language",
+ "multi_buffer",
+ "project",
+ "ui",
+ "workspace",
+]
+
+[[package]]
 name = "filedescriptor"
 version = "0.8.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -10756,6 +10770,7 @@ dependencies = [
  "buffer_diff",
  "db",
  "editor",
+ "file_preview",
  "fs",
  "gpui",
  "language",
@@ -17886,12 +17901,14 @@ dependencies = [
  "db",
  "editor",
  "file_icons",
+ "file_preview",
  "fs",
  "gpui",
  "language",
  "multi_buffer",
  "project",
  "serde_json",
+ "settings",
  "ui",
  "util",
  "workspace",
@@ -22867,6 +22884,7 @@ dependencies = [
  "feature_flags",
  "feedback",
  "file_finder",
+ "file_preview",
  "fs",
  "futures 0.3.34",
  "git",

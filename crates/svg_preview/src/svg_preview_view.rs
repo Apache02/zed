@@ -1,6 +1,7 @@
 use std::mem;
 use std::path::Path;
 use std::sync::Arc;
+use std::time::Duration;
 
 use file_icons::FileIcons;
 use gpui::{
@@ -21,9 +22,15 @@ use crate::{OpenFollowingPreview, OpenPreview, OpenPreviewToTheSide};
 pub struct SvgImage {
     buffer: Option<Entity<Buffer>>,
     current_svg: Option<Result<Arc<RenderImage>, SharedString>>,
+    hidden: bool,
+    /// The buffer changed while the image was hidden.
+    stale: bool,
     _refresh: Task<()>,
     _buffer_subscription: Option<Subscription>,
 }
+
+/// Rendering takes the whole image, so typing waits for a pause instead of rendering every key.
+const RENDER_DEBOUNCE: Duration = Duration::from_millis(200);
 
 impl SvgImage {
     pub fn new(
@@ -34,6 +41,8 @@ impl SvgImage {
         let mut this = Self {
             buffer: None,
             current_svg: None,
+            hidden: false,
+            stale: false,
             _refresh: Task::ready(()),
             _buffer_subscription: None,
         };
@@ -56,7 +65,7 @@ impl SvgImage {
             .map(|buffer| Self::create_buffer_subscription(buffer, window, cx));
         self.buffer = buffer;
         if self.buffer.is_some() {
-            self.render_image(window, cx);
+            self.render_image(false, window, cx);
         } else {
             self._refresh = Task::ready(());
             self.set_current(None, window, cx);
@@ -77,28 +86,49 @@ impl SvgImage {
             buffer,
             window,
             move |this, _buffer, event: &BufferEvent, window, cx| match event {
-                BufferEvent::Edited { .. } | BufferEvent::Saved | BufferEvent::Reloaded => {
-                    this.render_image(window, cx);
-                }
+                BufferEvent::Edited { .. } => this.render_image(true, window, cx),
+                BufferEvent::Saved | BufferEvent::Reloaded => this.render_image(false, window, cx),
                 _ => {}
             },
         )
     }
 
-    fn render_image(&mut self, window: &Window, cx: &mut Context<Self>) {
-        let Some(buffer) = self.buffer.as_ref() else {
+    pub fn set_hidden(&mut self, hidden: bool, window: &Window, cx: &mut Context<Self>) {
+        self.hidden = hidden;
+        if !hidden && mem::take(&mut self.stale) {
+            self.render_image(false, window, cx);
+        }
+    }
+
+    fn render_image(&mut self, debounce: bool, window: &Window, cx: &mut Context<Self>) {
+        if self.buffer.is_none() {
             return;
-        };
+        }
+        if self.hidden {
+            self.stale = true;
+            self._refresh = Task::ready(());
+            return;
+        }
         const SCALE_FACTOR: f32 = 1.0;
 
         let renderer = cx.svg_renderer();
-        let content = buffer.read(cx).snapshot();
-        let background_task = cx.background_spawn(async move {
-            renderer.render_single_frame(content.text().as_bytes(), SCALE_FACTOR)
-        });
-
         self._refresh = cx.spawn_in(window, async move |this, cx| {
-            let result = background_task.await;
+            if debounce {
+                cx.background_executor().timer(RENDER_DEBOUNCE).await;
+            }
+            let Ok(Some(content)) = this.read_with(cx, |image, cx| {
+                image
+                    .buffer
+                    .as_ref()
+                    .map(|buffer| buffer.read(cx).snapshot())
+            }) else {
+                return;
+            };
+            let result = cx
+                .background_spawn(async move {
+                    renderer.render_single_frame(content.text().as_bytes(), SCALE_FACTOR)
+                })
+                .await;
 
             this.update_in(cx, |image, window, cx| {
                 let current = result.map_err(|e| e.to_string().into());
@@ -120,6 +150,8 @@ impl SvgImage {
         cx.notify();
     }
 }
+
+impl EventEmitter<file_preview::PreviewRequest> for SvgImage {}
 
 impl Render for SvgImage {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
@@ -436,7 +468,7 @@ mod tests {
     use util::path;
     use util::rel_path::rel_path;
 
-    use super::SvgImage;
+    use super::{RENDER_DEBOUNCE, SvgImage};
 
     const SVG: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" width="4" height="4"/>"#;
     const OTHER_SVG: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" width="8" height="8"/>"#;
@@ -482,11 +514,36 @@ mod tests {
 
         buffer.update(cx, |buffer, cx| buffer.set_text("not svg", cx));
         cx.run_until_parked();
+        assert_eq!(
+            rendered(&image, cx),
+            Some(Ok(())),
+            "waits for a pause in typing"
+        );
+        cx.executor().advance_clock(RENDER_DEBOUNCE);
+        cx.run_until_parked();
         assert_eq!(rendered(&image, cx), Some(Err(())));
 
         buffer.update(cx, |buffer, cx| buffer.set_text(SVG, cx));
+        cx.executor().advance_clock(RENDER_DEBOUNCE);
         cx.run_until_parked();
         assert_eq!(rendered(&image, cx), Some(Ok(())));
+    }
+
+    #[gpui::test]
+    async fn test_hidden_svg_image_renders_when_shown(cx: &mut TestAppContext) {
+        init_test(cx);
+        let buffer = cx.new(|cx| Buffer::local(SVG, cx));
+        let (image, cx) = image_view(buffer.clone(), cx);
+
+        image.update_in(cx, |image, window, cx| image.set_hidden(true, window, cx));
+        buffer.update(cx, |buffer, cx| buffer.set_text("not svg", cx));
+        cx.executor().advance_clock(RENDER_DEBOUNCE);
+        cx.run_until_parked();
+        assert_eq!(rendered(&image, cx), Some(Ok(())), "a hidden image waits");
+
+        image.update_in(cx, |image, window, cx| image.set_hidden(false, window, cx));
+        cx.run_until_parked();
+        assert_eq!(rendered(&image, cx), Some(Err(())));
     }
 
     #[gpui::test]
