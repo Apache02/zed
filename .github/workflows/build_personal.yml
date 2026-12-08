@@ -40,15 +40,11 @@ jobs:
       CXX: clang++-18
       LLD: /usr/bin/ld.lld-18
       CARGO_INCREMENTAL: 0
-      # The runner's disk is too small for a release build with debug info.
+      # Nothing here uses debug info, and leaving it out makes the build faster and smaller.
       CARGO_PROFILE_RELEASE_DEBUG: 'false'
       ALLOW_MISSING_LICENSES: 1
     steps:
     - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd
-    - name: Free disk space
-      run: |
-        sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
-        df -h /
     - run: ./script/linux
     - run: ./script/download-wasi-sdk
     - run: ./script/bundle-linux --skip-sentry
