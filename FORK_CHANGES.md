@@ -13,6 +13,16 @@ update this file in the same branch. The exact commits are in `git log upstream-
 - The short commit SHA can be hidden: `"git": { "blame": { "show_sha": false } }`.
 - "Close Git Blame" in the context menu of the blame gutter.
 
+## Git history
+
+- "View History for Selection" in the editor context menu (`git: file history for selection`):
+  the commits that changed the selected lines (`git log -L`), shown in the Git Graph.
+  Unsaved and uncommitted edits are mapped back to the committed lines.
+  - Based on [zed-industries/zed#62810](https://github.com/zed-industries/zed/pull/62810)
+    by Sergey Afonin, open upstream.
+  - Added here: this action and "View File History" are unavailable in ignored and
+    untracked files, which have no history.
+
 ## SVG and Markdown files
 
 - They open in a single tab with Text, Split and Rendered modes, switched from the
