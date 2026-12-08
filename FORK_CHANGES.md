@@ -23,6 +23,14 @@ update this file in the same branch. The exact commits are in `git log upstream-
   - Added here: this action and "View File History" are unavailable in ignored and
     untracked files, which have no history.
 
+## Search Everywhere
+
+- One picker for classes, files, symbols, actions and text, with tabs to narrow the scope
+  (`search_everywhere: toggle`). An empty query lists recently opened files.
+  The JetBrains keymap binds double Shift to it instead of the command palette.
+  - Taken from [zed-industries/zed#66592](https://github.com/zed-industries/zed/pull/66592)
+    by makivlach, open upstream.
+
 ## SVG and Markdown files
 
 - They open in a single tab with Text, Split and Rendered modes, switched from the
