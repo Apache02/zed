@@ -39,11 +39,12 @@ use git::{
     blame::Blame,
     parse_git_remote_url,
     repository::{
-        Branch, BranchesScanResult, CommitData, CommitDetails, CommitFileStatus, CommitOptions,
-        CreateWorktreeTarget, DiffStatType, DiffType, FetchOptions, FileHistoryChangedFileSets,
-        GitAccess, GitCommitTemplate, GitRepository, InitialGraphCommitData, LogOrder, LogSource,
-        PushOptions, Remote, RemoteCommandOutput, RepoPath, ResetMode, SearchCommitArgs,
-        UpstreamTrackingStatus, Worktree as GitWorktree, delete_branch_flag, is_binary_content,
+        Branch, BranchesScanResult, CommitData, CommitDetails, CommitFileStatus, CommitOperation,
+        CommitOperationOutcome, CommitOptions, CreateWorktreeTarget, DiffStatType, DiffType,
+        FetchOptions, FileHistoryChangedFileSets, GitAccess, GitCommitTemplate, GitRepository,
+        InitialGraphCommitData, LogOrder, LogSource, PushOptions, Remote, RemoteCommandOutput,
+        RepoPath, ResetMode, SearchCommitArgs, UpstreamTrackingStatus, Worktree as GitWorktree,
+        delete_branch_flag, is_binary_content,
     },
     stash::{GitStash, StashEntry},
     status::{
@@ -1237,6 +1238,7 @@ impl GitStore {
         client.add_entity_request_handler(Self::handle_commit);
         client.add_entity_request_handler(Self::handle_run_hook);
         client.add_entity_request_handler(Self::handle_reset);
+        client.add_entity_request_handler(Self::handle_commit_operation);
         client.add_entity_request_handler(Self::handle_show);
         client.add_entity_request_handler(Self::handle_create_archive_checkpoint);
         client.add_entity_request_handler(Self::handle_restore_archive_checkpoint);
@@ -4682,6 +4684,8 @@ impl GitStore {
         let mode = match envelope.payload.mode() {
             git_reset::ResetMode::Soft => ResetMode::Soft,
             git_reset::ResetMode::Mixed => ResetMode::Mixed,
+            git_reset::ResetMode::Hard => ResetMode::Hard,
+            git_reset::ResetMode::Keep => ResetMode::Keep,
         };
 
         repository_handle
@@ -4690,6 +4694,42 @@ impl GitStore {
             })
             .await??;
         Ok(proto::Ack {})
+    }
+
+    async fn handle_commit_operation(
+        this: Entity<Self>,
+        envelope: TypedEnvelope<proto::GitCommitOperation>,
+        mut cx: AsyncApp,
+    ) -> Result<proto::GitCommitOperationResponse> {
+        use proto::git_commit_operation::Operation;
+
+        let repository_id = RepositoryId::from_proto(envelope.payload.repository_id);
+        let repository_handle = Self::repository_for_request(&this, repository_id, &mut cx)?;
+        let operation = match envelope
+            .payload
+            .operation
+            .context("missing commit operation")?
+        {
+            Operation::CheckoutRevision(commit) => CommitOperation::CheckoutRevision { commit },
+            Operation::CreateBranch(create_branch) => CommitOperation::CreateBranch {
+                commit: create_branch.commit,
+                name: create_branch.name,
+                checkout: create_branch.checkout,
+            },
+            Operation::CherryPick(commit) => CommitOperation::CherryPick { commit },
+            Operation::Revert(commit) => CommitOperation::Revert { commit },
+            Operation::AbortCherryPick(_) => CommitOperation::AbortCherryPick,
+            Operation::AbortRevert(_) => CommitOperation::AbortRevert,
+        };
+
+        let outcome = repository_handle
+            .update(&mut cx, |repository_handle, _| {
+                repository_handle.run_commit_operation(operation)
+            })
+            .await??;
+        Ok(proto::GitCommitOperationResponse {
+            stopped: outcome == CommitOperationOutcome::Stopped,
+        })
     }
 
     async fn handle_checkout_files(
@@ -7364,6 +7404,8 @@ impl Repository {
                             mode: match reset_mode {
                                 ResetMode::Soft => git_reset::ResetMode::Soft.into(),
                                 ResetMode::Mixed => git_reset::ResetMode::Mixed.into(),
+                                ResetMode::Hard => git_reset::ResetMode::Hard.into(),
+                                ResetMode::Keep => git_reset::ResetMode::Keep.into(),
                             },
                         })
                         .await?;
@@ -7388,6 +7430,80 @@ impl Repository {
         }
 
         receiver
+    }
+
+    pub fn run_commit_operation(
+        &mut self,
+        operation: CommitOperation,
+    ) -> oneshot::Receiver<Result<CommitOperationOutcome>> {
+        let id = self.id;
+        let status = match &operation {
+            CommitOperation::CheckoutRevision { commit } => {
+                format!("git checkout --detach {commit}")
+            }
+            CommitOperation::CreateBranch {
+                commit,
+                name,
+                checkout: true,
+            } => format!("git switch -c {name} {commit}"),
+            CommitOperation::CreateBranch {
+                commit,
+                name,
+                checkout: false,
+            } => format!("git branch {name} {commit}"),
+            CommitOperation::CherryPick { commit } => format!("git cherry-pick {commit}"),
+            CommitOperation::Revert { commit } => format!("git revert {commit}"),
+            CommitOperation::AbortCherryPick => "git cherry-pick --abort".to_string(),
+            CommitOperation::AbortRevert => "git revert --abort".to_string(),
+        };
+        self.send_job(
+            "commit_operation",
+            Some(status.into()),
+            move |git_repo, _| async move {
+                match git_repo {
+                    RepositoryState::Local(LocalRepositoryState {
+                        backend,
+                        environment,
+                        ..
+                    }) => backend.run_commit_operation(operation, environment).await,
+                    RepositoryState::Remote(RemoteRepositoryState { project_id, client }) => {
+                        use proto::git_commit_operation::{Abort, CreateBranch, Operation};
+                        let operation = match operation {
+                            CommitOperation::CheckoutRevision { commit } => {
+                                Operation::CheckoutRevision(commit)
+                            }
+                            CommitOperation::CreateBranch {
+                                commit,
+                                name,
+                                checkout,
+                            } => Operation::CreateBranch(CreateBranch {
+                                commit,
+                                name,
+                                checkout,
+                            }),
+                            CommitOperation::CherryPick { commit } => Operation::CherryPick(commit),
+                            CommitOperation::Revert { commit } => Operation::Revert(commit),
+                            CommitOperation::AbortCherryPick => {
+                                Operation::AbortCherryPick(Abort {})
+                            }
+                            CommitOperation::AbortRevert => Operation::AbortRevert(Abort {}),
+                        };
+                        let response = client
+                            .request(proto::GitCommitOperation {
+                                project_id: project_id.0,
+                                repository_id: id.to_proto(),
+                                operation: Some(operation),
+                            })
+                            .await?;
+                        Ok(if response.stopped {
+                            CommitOperationOutcome::Stopped
+                        } else {
+                            CommitOperationOutcome::Done
+                        })
+                    }
+                }
+            },
+        )
     }
 
     pub fn show(&mut self, commit: String) -> oneshot::Receiver<Result<CommitDetails>> {
