@@ -67,6 +67,45 @@ const MERMAID_ZOOM_DEBOUNCE: Duration = Duration::from_millis(300);
 type LinkStyleCallback = Rc<dyn Fn(&str, &App) -> Option<TextStyleRefinement>>;
 pub type CodeSpanLinkCallback = Arc<dyn Fn(&str, &App) -> Option<SharedString> + 'static>;
 type UrlHoverCallback = Rc<dyn Fn(Option<SharedString>, &mut Window, &mut App)>;
+type WordHoverCallback = Rc<dyn Fn(Option<HoveredWord>, &mut Window, &mut App)>;
+
+/// An identifier under the mouse cursor, reported by [`MarkdownElement::on_word_hover`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HoveredWord {
+    pub text: SharedString,
+    /// Byte range of the identifier in the markdown source.
+    pub source_range: Range<usize>,
+    /// Mouse position in window coordinates.
+    pub position: Point<Pixels>,
+    /// Whether the identifier is inside an inline code span or a code block.
+    pub in_code: bool,
+}
+
+/// Returns the byte range of the identifier (`[A-Za-z_][A-Za-z0-9_]*`, plus
+/// non-ASCII letters) containing the character that starts at `index` in
+/// `source`, if any.
+pub fn identifier_at(source: &str, index: usize) -> Option<Range<usize>> {
+    let is_identifier_char = |character: char| character.is_alphanumeric() || character == '_';
+    if !source.is_char_boundary(index) {
+        return None;
+    }
+    let character = source[index..].chars().next()?;
+    if !is_identifier_char(character) {
+        return None;
+    }
+    let start = source[..index]
+        .char_indices()
+        .rev()
+        .take_while(|(_, character)| is_identifier_char(*character))
+        .last()
+        .map_or(index, |(offset, _)| offset);
+    let end = source[index..]
+        .char_indices()
+        .find(|(_, character)| !is_identifier_char(*character))
+        .map_or(source.len(), |(offset, _)| index + offset);
+    let first = source[start..end].chars().next()?;
+    (first.is_alphabetic() || first == '_').then_some(start..end)
+}
 type SourceClickCallback = Box<dyn Fn(usize, usize, &mut Window, &mut App) -> bool>;
 type CheckboxToggleCallback = Rc<dyn Fn(Range<usize>, bool, &mut Window, &mut App)>;
 /// Invoked when a mermaid diagram's zoom level changes (via scroll gesture or
@@ -1608,6 +1647,31 @@ impl ParsedMarkdown {
         &self.events
     }
 
+    /// Whether `source_index` falls inside an inline code span or a code block.
+    pub fn is_code_at(&self, source_index: usize) -> bool {
+        let mut code_block_depth = 0usize;
+        for (range, event) in self.events.iter() {
+            match event {
+                MarkdownEvent::Start(MarkdownTag::CodeBlock { .. }) => code_block_depth += 1,
+                MarkdownEvent::End(MarkdownTagEnd::CodeBlock) => {
+                    code_block_depth = code_block_depth.saturating_sub(1)
+                }
+                MarkdownEvent::Code | MarkdownEvent::SubstitutedCode(_) => {
+                    if range.contains(&source_index) {
+                        return true;
+                    }
+                }
+                MarkdownEvent::Text | MarkdownEvent::SubstitutedText(_) => {
+                    if code_block_depth > 0 && range.contains(&source_index) {
+                        return true;
+                    }
+                }
+                _ => {}
+            }
+        }
+        false
+    }
+
     /// The source offset of the first block that renders anything. Leading blank lines and
     /// HTML blocks that render nothing (such as a comment) come before it, so this is the
     /// block that sits at the top of the rendered markdown.
@@ -1931,6 +1995,7 @@ pub struct MarkdownElement {
     input_focus_handle: Option<FocusHandle>,
     on_url_click: Option<Rc<dyn Fn(SharedString, &mut Window, &mut App)>>,
     on_url_hover: Option<UrlHoverCallback>,
+    on_word_hover: Option<WordHoverCallback>,
     code_span_link: Option<CodeSpanLinkCallback>,
     on_source_click: Option<SourceClickCallback>,
     on_checkbox_toggle: Option<CheckboxToggleCallback>,
@@ -1958,6 +2023,7 @@ impl MarkdownElement {
             input_focus_handle: None,
             on_url_click: None,
             on_url_hover: None,
+            on_word_hover: None,
             code_span_link: None,
             on_source_click: None,
             on_checkbox_toggle: None,
@@ -2022,6 +2088,16 @@ impl MarkdownElement {
         handler: impl Fn(Option<SharedString>, &mut Window, &mut App) + 'static,
     ) -> Self {
         self.on_url_hover = Some(Rc::new(handler));
+        self
+    }
+
+    /// Called on mouse move with the identifier under the cursor (or `None`
+    /// when the cursor isn't over one, or has left the element).
+    pub fn on_word_hover(
+        mut self,
+        handler: impl Fn(Option<HoveredWord>, &mut Window, &mut App) + 'static,
+    ) -> Self {
+        self.on_word_hover = Some(Rc::new(handler));
         self
     }
 
@@ -2511,6 +2587,7 @@ impl MarkdownElement {
 
         let on_open_url = self.on_url_click.take();
         let on_url_hover = self.on_url_hover.take();
+        let on_word_hover = self.on_word_hover.take();
         let on_source_click = self.on_source_click.take();
 
         self.on_mouse_event(window, cx, {
@@ -2661,6 +2738,18 @@ impl MarkdownElement {
                                 .footnote_ref_for_source_index(source_index)
                                 .is_some()
                         });
+                    if let Some(on_word_hover) = on_word_hover.as_ref() {
+                        let word = source_index.and_then(|source_index| {
+                            let range = identifier_at(&markdown.source, source_index)?;
+                            Some(HoveredWord {
+                                text: markdown.source[range.clone()].to_string().into(),
+                                in_code: markdown.parsed_markdown.is_code_at(range.start),
+                                source_range: range,
+                                position: event.position,
+                            })
+                        });
+                        on_word_hover(word, window, cx);
+                    }
                     if let Some(on_url_hover) = on_url_hover.as_ref() {
                         on_url_hover(hovered_url, window, cx);
                     }
@@ -10143,4 +10232,51 @@ mod tests {
         (321, "- a\n  > b\n  ```\n  c\n  ```\n- d\n", &["c\n"]),
         (324, "1. ```\n   foo\n   ```\n\n   bar\n", &["foo\n"]),
     ];
+}
+
+#[cfg(test)]
+mod identifier_at_tests {
+    use super::identifier_at;
+
+    #[test]
+    fn finds_identifier_around_index() {
+        let source = "let x: HashMap<String, u32>";
+        let at = |index| identifier_at(source, index).map(|range| &source[range]);
+        assert_eq!(at(7), Some("HashMap"));
+        assert_eq!(at(10), Some("HashMap"));
+        assert_eq!(at(13), Some("HashMap"));
+        // Punctuation and spaces right after an identifier are not part of it.
+        assert_eq!(at(14), None);
+        assert_eq!(at(6), None);
+        assert_eq!(at(15), Some("String"));
+        assert_eq!(at(25), Some("u32"));
+        assert_eq!(at(4), Some("x"));
+        assert_eq!(at(5), None);
+        assert_eq!(at(source.len()), None);
+    }
+
+    #[test]
+    fn rejects_numbers_and_handles_unicode() {
+        assert_eq!(identifier_at("size = 42", 8), None);
+        let source = "typ Žluťoučký";
+        let range = identifier_at(source, 6).unwrap();
+        assert_eq!(&source[range], "Žluťoučký");
+        // Not on a char boundary.
+        assert_eq!(identifier_at(source, 5), None);
+    }
+
+    #[test]
+    fn detects_code_spans_and_code_blocks() {
+        let source = "Returns a `Foo` value.\n\n```rust\nstruct Bar;\n```\n";
+        let parsed = super::parse_markdown_with_options(source, false, false, false);
+        let parsed = super::ParsedMarkdown {
+            events: std::sync::Arc::from(parsed.events),
+            ..Default::default()
+        };
+        let index_of = |needle: &str| source.find(needle).unwrap();
+        assert!(!parsed.is_code_at(index_of("Returns")));
+        assert!(parsed.is_code_at(index_of("Foo")));
+        assert!(!parsed.is_code_at(index_of("value")));
+        assert!(parsed.is_code_at(index_of("Bar")));
+    }
 }

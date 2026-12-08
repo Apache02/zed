@@ -23,6 +23,18 @@ update this file in the same branch. The exact commits are in `git log upstream-
   - Added here: this action and "View File History" are unavailable in ignored and
     untracked files, which have no history.
 
+## Hover popovers
+
+- Resting the mouse on a type name inside a hover popover opens a nested popover with
+  that type's declaration, including doc comments and attributes. Clicking it jumps to
+  the declaration. Types the language server doesn't return from `workspace/symbol`
+  get no preview.
+  - Taken from [zed-industries/zed#66593](https://github.com/zed-industries/zed/pull/66593)
+    by makivlach, closed upstream.
+  - Changed here: only words in code spans and code blocks are looked up, not prose; a
+    long doc comment is cut so the declaration line stays visible; text in the preview
+    can be selected without jumping away.
+
 ## Git Graph
 
 - Branch filter in the graph toolbar: a searchable list of local and remote branches where
