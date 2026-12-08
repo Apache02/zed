@@ -32,6 +32,14 @@ update this file in the same branch. The exact commits are in `git log upstream-
     by Viacheslav Solomin, open upstream.
   - Added here: "Show Only This Branch" in the context menu of a branch label; branches that
     no longer exist are skipped, and when none is left the graph shows all branches.
+- The commit context menu, in the Git Graph and in the Git panel's history, runs git on the
+  commit, as in JetBrains IDEs: Checkout Revision (detached HEAD), New Branch… (optionally
+  checked out), Cherry-Pick, Revert Commit, and Reset Current Branch to Here… with Soft, Mixed,
+  Hard or Keep. A merge commit is cherry-picked or reverted against its first parent. When a
+  cherry-pick or revert stops on conflicts, a toast offers to abort it.
+  - Inspired by [zed-industries/zed#53316](https://github.com/zed-industries/zed/pull/53316),
+    closed upstream; written here.
+  - The new `GitCommitOperation` proto message uses ids 10001–10002, far from upstream's.
 
 ## Search Everywhere
 
