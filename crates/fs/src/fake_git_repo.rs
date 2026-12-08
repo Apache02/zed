@@ -12,10 +12,11 @@ use git::{
     Oid, RunHook,
     blame::Blame,
     repository::{
-        AskPassDelegate, Branch, CommitData, CommitDataReader, CommitDetails, CommitOptions,
-        CreateWorktreeTarget, FetchOptions, FileHistoryChangedFileSets, GRAPH_CHUNK_SIZE,
-        GitAccess, GitRepository, InitialGraphCommitData, LogOrder, LogSource, PushOptions,
-        RefEdit, Remote, RepoPath, ResetMode, SearchCommitArgs, Worktree, commit_hash_search_query,
+        AskPassDelegate, Branch, CommitData, CommitDataReader, CommitDetails, CommitOperation,
+        CommitOperationOutcome, CommitOptions, CreateWorktreeTarget, FetchOptions,
+        FileHistoryChangedFileSets, GRAPH_CHUNK_SIZE, GitAccess, GitRepository,
+        InitialGraphCommitData, LogOrder, LogSource, PushOptions, RefEdit, Remote, RepoPath,
+        ResetMode, SearchCommitArgs, Worktree, commit_hash_search_query,
         original_repo_path_from_common_dir,
     },
     stash::GitStash,
@@ -473,6 +474,9 @@ impl GitRepository for FakeGitRepository {
         _env: Arc<HashMap<String, String>>,
     ) -> BoxFuture<'_, Result<()>> {
         self.with_state_async(true, move |state| {
+            if matches!(mode, ResetMode::Hard | ResetMode::Keep) {
+                bail!("the fake repository has no working tree to reset");
+            }
             let pop_count = if commit == "HEAD~" || commit == "HEAD^" {
                 1
             } else if let Some(suffix) = commit.strip_prefix("HEAD~") {
@@ -509,10 +513,49 @@ impl GitRepository for FakeGitRepository {
                     state.head_contents = snapshot.head_contents;
                     state.index_contents = state.head_contents.clone();
                 }
+                ResetMode::Hard | ResetMode::Keep => {
+                    bail!("the fake repository has no working tree to reset")
+                }
             }
 
             state.refs.insert("HEAD".into(), snapshot.sha);
             Ok(())
+        })
+    }
+
+    fn run_commit_operation(
+        &self,
+        operation: CommitOperation,
+        _env: Arc<HashMap<String, String>>,
+    ) -> BoxFuture<'_, Result<CommitOperationOutcome>> {
+        self.with_state_async(true, move |state| {
+            match operation {
+                CommitOperation::CheckoutRevision { commit } => {
+                    state.refs.insert("HEAD".into(), commit);
+                    state.current_branch_name = None;
+                }
+                CommitOperation::CreateBranch {
+                    commit,
+                    name,
+                    checkout,
+                } => {
+                    if state.branches.contains(&name) {
+                        bail!("a branch named '{name}' already exists");
+                    }
+                    state.branches.insert(name.clone());
+                    if checkout {
+                        state.refs.insert("HEAD".into(), commit);
+                        state.current_branch_name = Some(name);
+                    }
+                }
+                CommitOperation::CherryPick { .. }
+                | CommitOperation::Revert { .. }
+                | CommitOperation::AbortCherryPick
+                | CommitOperation::AbortRevert => {
+                    bail!("the fake repository cannot apply commits")
+                }
+            }
+            Ok(CommitOperationOutcome::Done)
         })
     }
 

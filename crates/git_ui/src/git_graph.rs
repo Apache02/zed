@@ -1,5 +1,6 @@
 pub use crate::commit_context_menu::{CopyCommitSha, CopyCommitTag, OpenCommitView};
 use crate::{
+    branch_picker,
     commit_context_menu::{
         CUSTOM_GIT_COMMANDS_DOCS_SLUG, CommitContextMenuData, CommitContextMenuSource,
         commit_context_menu, git_context_menu_tasks, git_task_context,
@@ -59,10 +60,11 @@ use time::{OffsetDateTime, UtcOffset, format_description::BorrowedFormatItem};
 use ui::{
     Chip, ColumnWidthConfig, CommonAnimationExt as _, ContextMenu, ContextMenuEntry, DiffStat,
     Disclosure, Divider, HeaderResizeInfo, HighlightedLabel, IndentGuideColors, ListItem,
-    ListItemSpacing, RedistributableColumnsState, ScrollableHandle, Table, TableInteractionState,
-    TableRenderContext, TableResizeBehavior, Tooltip, WithScrollbar, bind_redistributable_columns,
-    prelude::*, redistribute_hidden_fractions, redistribute_hidden_widths,
-    render_redistributable_columns_resize_handles, render_table_header, table_row::TableRow,
+    ListItemSpacing, PopoverMenu, RedistributableColumnsState, ScrollableHandle, Table,
+    TableInteractionState, TableRenderContext, TableResizeBehavior, Tooltip, WithScrollbar,
+    bind_redistributable_columns, prelude::*, redistribute_hidden_fractions,
+    redistribute_hidden_widths, render_redistributable_columns_resize_handles, render_table_header,
+    table_row::TableRow,
 };
 use util::{ResultExt, debug_panic};
 use workspace::{
@@ -1770,6 +1772,8 @@ struct GitGraphContextMenu {
 #[derive(Clone)]
 struct RefMenuEntry {
     ref_name: Option<SharedString>,
+    /// Set when the ref is a branch and the graph can be filtered by branch.
+    filter_branch: Option<SharedString>,
     git_tasks: Vec<(TaskSourceKind, ResolvedTask)>,
 }
 
@@ -1784,6 +1788,16 @@ impl RefMenuEntry {
             menu = menu.entry("Copy Ref Name", None, move |_window, cx| {
                 cx.write_to_clipboard(ClipboardItem::new_string(ref_name.to_string()));
             });
+        }
+
+        if let Some(branch) = self.filter_branch {
+            menu = menu.entry(
+                "Show Only This Branch",
+                None,
+                window.handler_for(git_graph, move |this, _window, cx| {
+                    this.set_log_source(LogSource::Branch(branch.clone()), cx);
+                }),
+            );
         }
 
         menu = menu.separator().header("Custom Commands");
@@ -1864,6 +1878,29 @@ pub struct GitGraph {
     nav_history: Option<ItemNavHistory>,
 }
 
+fn toggled_branch_filter_source(source: &LogSource, branch: &git::repository::Branch) -> LogSource {
+    let mut branches = match source {
+        LogSource::Branch(current_branch) => vec![current_branch.clone()],
+        LogSource::Branches(branches) => branches.clone(),
+        _ => Vec::new(),
+    };
+    if let Some(index) = branches
+        .iter()
+        .position(|current_branch| branch_picker::branch_matches_ref(branch, current_branch))
+    {
+        branches.remove(index);
+    } else {
+        branches.push(branch.ref_name.clone());
+        branches.sort_unstable();
+    }
+
+    match branches.as_slice() {
+        [] => LogSource::All,
+        [branch] => LogSource::Branch(branch.clone()),
+        _ => LogSource::Branches(branches),
+    }
+}
+
 impl GitGraph {
     fn invalidate_state(&mut self, cx: &mut Context<Self>) {
         if self.pending_select_sha.is_none() {
@@ -1897,6 +1934,28 @@ impl GitGraph {
         if self.selected_entry_idx.is_none() {
             self.clear_selection();
         }
+    }
+
+    /// The selected commit stays selected when it is still in the filtered graph.
+    fn set_log_source(&mut self, source: LogSource, cx: &mut Context<Self>) {
+        if self.log_source == source {
+            return;
+        }
+        self.log_source = source;
+        self.invalidate_state(cx);
+    }
+
+    /// File and selection history keep their own scope, so they have no branch filter.
+    fn shows_branch_filter(&self) -> bool {
+        matches!(
+            self.log_source,
+            LogSource::All | LogSource::Branch(_) | LogSource::Branches(_)
+        )
+    }
+
+    fn toggle_branch_filter(&mut self, branch: &git::repository::Branch, cx: &mut Context<Self>) {
+        let source = toggled_branch_filter_source(&self.log_source, branch);
+        self.set_log_source(source, cx);
     }
 
     /// Computes the height of a single commit row in the git graph.
@@ -2196,6 +2255,17 @@ impl GitGraph {
                             AllCommitCount::NotLoaded => 0,
                         };
                         self.graph_data.max_commit_count = AllCommitCount::FullyLoaded(count);
+                        // Every branch has at least one commit, so an empty result means
+                        // all filtered branches are gone.
+                        let loaded_nothing = repository
+                            .read(cx)
+                            .get_graph_data(source.clone(), *order)
+                            .is_some_and(|data| data.commit_data.is_empty());
+                        if loaded_nothing
+                            && matches!(source, LogSource::Branch(_) | LogSource::Branches(_))
+                        {
+                            self.set_log_source(LogSource::All, cx);
+                        }
                         cx.notify();
                     }
                     GitGraphEvent::LoadingError => {
@@ -3265,8 +3335,14 @@ impl GitGraph {
             &self.workspace,
             cx,
         );
+        let filter_branch = ref_name.clone().filter(|ref_name| {
+            self.shows_branch_filter()
+                && !name.starts_with("tag: ")
+                && !ref_name.starts_with("refs/")
+        });
         RefMenuEntry {
             ref_name,
+            filter_branch,
             git_tasks,
         }
     }
@@ -3399,8 +3475,80 @@ impl GitGraph {
         self.set_context_menu(context_menu, position, None, window, cx);
     }
 
+    fn render_branch_filter(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let repository = self.get_repository(cx);
+        let selected_branches = match &self.log_source {
+            LogSource::Branch(name) => vec![name.clone()],
+            LogSource::Branches(branches) => branches.clone(),
+            _ => Vec::new(),
+        };
+        let label: SharedString = match selected_branches.as_slice() {
+            [] => "All Branches".into(),
+            [branch] => branch
+                .strip_prefix("refs/heads/")
+                .or_else(|| branch.strip_prefix("refs/remotes/"))
+                .unwrap_or(branch)
+                .to_owned()
+                .into(),
+            branches => format!("{} Branches", branches.len()).into(),
+        };
+        let workspace = self.workspace.clone();
+        let git_graph = cx.entity();
+
+        h_flex()
+            .ml_auto()
+            .gap_1()
+            .child(
+                PopoverMenu::new("git-graph-branch-filter")
+                    .menu({
+                        let selected_branches = selected_branches.clone();
+                        move |window, cx| {
+                            let git_graph = git_graph.clone();
+                            let on_toggle: branch_picker::SelectBranchCallback = Arc::new(
+                                move |branch: git::repository::Branch,
+                                      _window: &mut Window,
+                                      cx: &mut App| {
+                                    git_graph.update(cx, |this, cx| {
+                                        this.toggle_branch_filter(&branch, cx);
+                                    });
+                                },
+                            );
+                            Some(branch_picker::select_multiple_popover(
+                                workspace.clone(),
+                                repository.clone(),
+                                selected_branches.clone(),
+                                on_toggle,
+                                window,
+                                cx,
+                            ))
+                        }
+                    })
+                    .trigger_with_tooltip(
+                        Button::new("git-graph-branch-filter-trigger", label).end_icon(
+                            Icon::new(IconName::ChevronDown)
+                                .size(IconSize::XSmall)
+                                .color(Color::Muted),
+                        ),
+                        Tooltip::text("Filter by Branch"),
+                    ),
+            )
+            .when(!selected_branches.is_empty(), |this| {
+                this.child(
+                    IconButton::new("git-graph-branch-filter-clear", IconName::Close)
+                        .shape(ui::IconButtonShape::Square)
+                        .icon_size(IconSize::Small)
+                        .tooltip(Tooltip::text("Show All Branches"))
+                        .on_click(cx.listener(|this, _, _window, cx| {
+                            this.set_log_source(LogSource::All, cx);
+                        })),
+                )
+            })
+    }
+
     fn render_search_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let color = cx.theme().colors();
+        let border_color = cx.theme().colors().border_variant;
+        let toolbar_background = cx.theme().colors().toolbar_background;
+        let show_branch_filter = self.shows_branch_filter() && self.get_repository(cx).is_some();
         let query_focus_handle = self
             .search_state
             .editor
@@ -3417,7 +3565,7 @@ impl GitGraph {
             .p_1p5()
             .gap_1p5()
             .border_b_1()
-            .border_color(color.border_variant)
+            .border_color(border_color)
             .child(
                 h_flex()
                     .h_8()
@@ -3427,9 +3575,9 @@ impl GitGraph {
                     .gap_1()
                     .track_focus(&query_focus_handle)
                     .border_1()
-                    .border_color(color.border_variant)
+                    .border_color(border_color)
                     .rounded_md()
-                    .bg(color.toolbar_background)
+                    .bg(toolbar_background)
                     .on_action(cx.listener(Self::confirm_search))
                     .child(self.search_state.editor.clone())
                     .child({
@@ -3540,6 +3688,9 @@ impl GitGraph {
                             ),
                     ),
             )
+            .when(show_branch_filter, |this| {
+                this.child(self.render_branch_filter(cx))
+            })
     }
 
     fn render_loading_spinner(&self, cx: &App) -> AnyElement {
@@ -5592,6 +5743,7 @@ mod persistence {
     pub const LOG_SOURCE_BRANCH: i32 = 1;
     pub const LOG_SOURCE_SHA: i32 = 2;
     pub const LOG_SOURCE_PATH: i32 = 3;
+    pub const LOG_SOURCE_BRANCHES: i32 = 4;
 
     pub const LOG_ORDER_DATE: i32 = 0;
     pub const LOG_ORDER_TOPO: i32 = 1;
@@ -5602,6 +5754,7 @@ mod persistence {
         match log_source {
             LogSource::All => LOG_SOURCE_ALL,
             LogSource::Branch(_) => LOG_SOURCE_BRANCH,
+            LogSource::Branches(_) => LOG_SOURCE_BRANCHES,
             LogSource::Sha(_) => LOG_SOURCE_SHA,
             LogSource::Path(_) => LOG_SOURCE_PATH,
             // Selection is a transient view opened from an editor selection
@@ -5615,6 +5768,7 @@ mod persistence {
         match log_source {
             LogSource::All => None,
             LogSource::Branch(branch) => Some(branch.to_string()),
+            LogSource::Branches(branches) => serde_json::to_string(branches).ok(),
             LogSource::Sha(oid) => Some(oid.to_string()),
             LogSource::Path(path) => Some(path.as_unix_str().to_string()),
             LogSource::Selection { path, .. } => Some(path.as_unix_str().to_string()),
@@ -5637,6 +5791,13 @@ mod persistence {
                 .log_source_value
                 .as_ref()
                 .map(|v| LogSource::Branch(v.clone().into()))
+                .unwrap_or_default(),
+            Some(LOG_SOURCE_BRANCHES) => state
+                .log_source_value
+                .as_ref()
+                .and_then(|value| serde_json::from_str(value).ok())
+                .filter(|branches: &Vec<gpui::SharedString>| !branches.is_empty())
+                .map(LogSource::Branches)
                 .unwrap_or_default(),
             Some(LOG_SOURCE_SHA) => state
                 .log_source_value
@@ -6453,6 +6614,21 @@ mod tests {
             NotificationId::named("selection-history-diff-load-failed".into())
         );
         assert!(load.message().contains("backend failed"));
+    }
+
+    #[test]
+    fn test_toggle_branch_filter_removes_short_branch_ref() {
+        let branch = git::repository::Branch {
+            is_head: true,
+            ref_name: "refs/heads/main".into(),
+            upstream: None,
+            most_recent_commit: None,
+        };
+
+        assert_eq!(
+            toggled_branch_filter_source(&LogSource::Branch("main".into()), &branch),
+            LogSource::All
+        );
     }
 
     fn build_oid_to_row_map(graph: &GraphData) -> HashMap<Oid, usize> {
@@ -8257,6 +8433,29 @@ mod tests {
         assert_eq!(
             persistence::deserialize_log_source(&branch_state),
             LogSource::Branch("refs/heads/main".into())
+        );
+
+        let branches = vec!["refs/heads/main".into(), "refs/heads/feature".into()];
+        let branches_state = SerializedGitGraphState {
+            log_source_type: Some(persistence::LOG_SOURCE_BRANCHES),
+            log_source_value: persistence::serialize_log_source_value(&LogSource::Branches(
+                branches.clone(),
+            )),
+            ..Default::default()
+        };
+        assert_eq!(
+            persistence::deserialize_log_source(&branches_state),
+            LogSource::Branches(branches)
+        );
+
+        let empty_branches_state = SerializedGitGraphState {
+            log_source_type: Some(persistence::LOG_SOURCE_BRANCHES),
+            log_source_value: Some("[]".to_string()),
+            ..Default::default()
+        };
+        assert_eq!(
+            persistence::deserialize_log_source(&empty_branches_state),
+            LogSource::All
         );
 
         let sha_state = SerializedGitGraphState {

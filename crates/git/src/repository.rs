@@ -641,6 +641,7 @@ pub struct Remote {
     pub name: SharedString,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ResetMode {
     /// Reset the branch pointer, leave index and worktree unchanged (this will make it look like things that were
     /// committed are now staged).
@@ -648,6 +649,41 @@ pub enum ResetMode {
     /// Reset the branch pointer and index, leave worktree unchanged (this makes it look as though things that were
     /// committed are now unstaged).
     Mixed,
+    /// Reset the branch pointer, index and worktree, discarding all uncommitted changes.
+    Hard,
+    /// Like `Hard`, but keep uncommitted changes; git refuses when they touch files that the
+    /// reset would change.
+    Keep,
+}
+
+/// An operation on a single commit, started from a commit's context menu.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CommitOperation {
+    /// Detach HEAD at the commit.
+    CheckoutRevision {
+        commit: String,
+    },
+    CreateBranch {
+        commit: String,
+        name: String,
+        checkout: bool,
+    },
+    CherryPick {
+        commit: String,
+    },
+    Revert {
+        commit: String,
+    },
+    AbortCherryPick,
+    AbortRevert,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CommitOperationOutcome {
+    Done,
+    /// A cherry-pick or revert stopped and waits for the user to resolve it and commit, or to
+    /// abort.
+    Stopped,
 }
 
 #[derive(Debug, Clone, Hash, PartialEq, Eq)]
@@ -719,6 +755,7 @@ pub enum LogSource {
     #[default]
     All,
     Branch(SharedString),
+    Branches(Vec<SharedString>),
     Sha(Oid),
     Path(RepoPath),
     /// History for a line range within a file. Uses
@@ -739,7 +776,9 @@ impl LogSource {
     pub fn path(&self) -> Option<&RepoPath> {
         match self {
             LogSource::Path(path) | LogSource::Selection { path, .. } => Some(path),
-            LogSource::All | LogSource::Branch(_) | LogSource::Sha(_) => None,
+            LogSource::All | LogSource::Branch(_) | LogSource::Branches(_) | LogSource::Sha(_) => {
+                None
+            }
         }
     }
 
@@ -752,7 +791,15 @@ impl LogSource {
                 Cow::Borrowed("--tags"),
                 Cow::Borrowed("HEAD"),
             ],
-            LogSource::Branch(branch) => vec![Cow::Borrowed(branch.as_str())],
+            // A branch filter restored from a previous session may name a branch that has
+            // since been deleted; git would otherwise fail the whole log.
+            LogSource::Branch(branch) => vec![
+                Cow::Borrowed("--ignore-missing"),
+                Cow::Borrowed(branch.as_str()),
+            ],
+            LogSource::Branches(branches) => std::iter::once(Cow::Borrowed("--ignore-missing"))
+                .chain(branches.iter().map(|branch| Cow::Borrowed(branch.as_ref())))
+                .collect(),
             LogSource::Sha(oid) => vec![Cow::Owned(oid.to_string())],
             LogSource::Path(path) => vec![
                 Cow::Borrowed("--follow"),
@@ -946,6 +993,12 @@ pub trait GitRepository: Send + Sync {
         mode: ResetMode,
         env: Arc<HashMap<String, String>>,
     ) -> BoxFuture<'_, Result<()>>;
+
+    fn run_commit_operation(
+        &self,
+        operation: CommitOperation,
+        env: Arc<HashMap<String, String>>,
+    ) -> BoxFuture<'_, Result<CommitOperationOutcome>>;
 
     /// Restores `paths` in the working tree.
     ///
@@ -1604,6 +1657,8 @@ impl GitRepository for RealGitRepository {
             let mode_flag = match mode {
                 ResetMode::Mixed => "--mixed",
                 ResetMode::Soft => "--soft",
+                ResetMode::Hard => "--hard",
+                ResetMode::Keep => "--keep",
             };
 
             let output = git
@@ -1617,6 +1672,93 @@ impl GitRepository for RealGitRepository {
                 String::from_utf8_lossy(&output.stderr),
             );
             Ok(())
+        }
+        .boxed()
+    }
+
+    fn run_commit_operation(
+        &self,
+        operation: CommitOperation,
+        env: Arc<HashMap<String, String>>,
+    ) -> BoxFuture<'_, Result<CommitOperationOutcome>> {
+        let git = self.git_binary_in_worktree();
+        async move {
+            let git = git?;
+            // A merge commit has no single diff to apply; take it against its first parent,
+            // the branch it was merged into.
+            let is_merge_commit = async |commit: &str| {
+                git.run(&["rev-parse", "--verify", "--quiet", &format!("{commit}^2")])
+                    .await
+                    .is_ok()
+            };
+            let (args, stop_marker, failure) = match &operation {
+                CommitOperation::CheckoutRevision { commit } => (
+                    vec!["checkout".into(), "--detach".into(), commit.clone()],
+                    None,
+                    "Failed to check out the revision",
+                ),
+                CommitOperation::CreateBranch {
+                    commit,
+                    name,
+                    checkout: true,
+                } => (
+                    vec!["switch".into(), "-c".into(), name.clone(), commit.clone()],
+                    None,
+                    "Failed to create the branch",
+                ),
+                CommitOperation::CreateBranch {
+                    commit,
+                    name,
+                    checkout: false,
+                } => (
+                    vec!["branch".into(), name.clone(), commit.clone()],
+                    None,
+                    "Failed to create the branch",
+                ),
+                CommitOperation::CherryPick { commit } => {
+                    let mut args = vec!["cherry-pick".to_string()];
+                    if is_merge_commit(commit).await {
+                        args.extend(["-m".into(), "1".into()]);
+                    }
+                    args.push(commit.clone());
+                    (args, Some("CHERRY_PICK_HEAD"), "Failed to cherry-pick")
+                }
+                CommitOperation::Revert { commit } => {
+                    let mut args = vec!["revert".to_string(), "--no-edit".into()];
+                    if is_merge_commit(commit).await {
+                        args.extend(["-m".into(), "1".into()]);
+                    }
+                    args.push(commit.clone());
+                    (args, Some("REVERT_HEAD"), "Failed to revert")
+                }
+                CommitOperation::AbortCherryPick => (
+                    vec!["cherry-pick".into(), "--abort".into()],
+                    None,
+                    "Failed to abort the cherry-pick",
+                ),
+                CommitOperation::AbortRevert => (
+                    vec!["revert".into(), "--abort".into()],
+                    None,
+                    "Failed to abort the revert",
+                ),
+            };
+
+            let output = git.build_command(&args).envs(env.iter()).output().await?;
+            if output.status.success() {
+                return Ok(CommitOperationOutcome::Done);
+            }
+            if let Some(stop_marker) = stop_marker
+                && git
+                    .run(&["rev-parse", "--verify", "--quiet", stop_marker])
+                    .await
+                    .is_ok()
+            {
+                return Ok(CommitOperationOutcome::Stopped);
+            }
+            anyhow::bail!(
+                "{failure}:\n{}",
+                String::from_utf8_lossy(&output.stderr).trim()
+            )
         }
         .boxed()
     }
@@ -5617,6 +5759,210 @@ mod tests {
         assert_eq!(graph_data[0].sha, commit_sha);
     }
 
+    fn commit_operation_env() -> Arc<HashMap<String, String>> {
+        Arc::new(HashMap::from_iter(
+            [
+                ("GIT_AUTHOR_NAME", "test"),
+                ("GIT_AUTHOR_EMAIL", "test@zed.dev"),
+                ("GIT_COMMITTER_NAME", "test"),
+                ("GIT_COMMITTER_EMAIL", "test@zed.dev"),
+            ]
+            .map(|(key, value)| (key.to_string(), value.to_string())),
+        ))
+    }
+
+    /// A repository with `main` at "base" → "main change" and `feature` at
+    /// "base" → "feature change", both editing `file`.
+    fn diverged_repository(path: &Path, cx: &TestAppContext) -> RealGitRepository {
+        git_init_repo(path);
+        fs::write(path.join("file"), "base\n").unwrap();
+        git_command(path, ["add", "file"]);
+        git_command(path, ["commit", "-m", "base"]);
+        git_command(path, ["branch", "feature"]);
+        fs::write(path.join("file"), "main change\n").unwrap();
+        git_command(path, ["commit", "-am", "main change"]);
+        git_command(path, ["checkout", "feature"]);
+        fs::write(path.join("file"), "feature change\n").unwrap();
+        git_command(path, ["commit", "-am", "feature change"]);
+        fs::write(path.join("other"), "other\n").unwrap();
+        git_command(path, ["add", "other"]);
+        git_command(path, ["commit", "-m", "add other"]);
+        git_command(path, ["checkout", "main"]);
+        RealGitRepository::new(&path.join(".git"), None, Some("git".into()), cx.executor()).unwrap()
+    }
+
+    #[gpui::test]
+    async fn test_cherry_pick_and_stop_on_conflicts(cx: &mut TestAppContext) {
+        disable_git_global_config();
+        cx.executor().allow_parking();
+        let repo_dir = tempfile::tempdir().unwrap();
+        let path = repo_dir.path();
+        let repo = diverged_repository(path, cx);
+
+        let add_other = git_command_output(path, ["rev-parse", "feature"]);
+        let outcome = repo
+            .run_commit_operation(
+                CommitOperation::CherryPick { commit: add_other },
+                commit_operation_env(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(outcome, CommitOperationOutcome::Done);
+        assert_eq!(
+            git_command_output(path, ["log", "-1", "--format=%s"]),
+            "add other"
+        );
+
+        let feature_change = git_command_output(path, ["rev-parse", "feature~1"]);
+        let outcome = repo
+            .run_commit_operation(
+                CommitOperation::CherryPick {
+                    commit: feature_change,
+                },
+                commit_operation_env(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(outcome, CommitOperationOutcome::Stopped);
+        git_command(path, ["rev-parse", "--verify", "CHERRY_PICK_HEAD"]);
+
+        let outcome = repo
+            .run_commit_operation(CommitOperation::AbortCherryPick, commit_operation_env())
+            .await
+            .unwrap();
+        assert_eq!(outcome, CommitOperationOutcome::Done);
+        assert_eq!(
+            fs::read_to_string(path.join("file")).unwrap(),
+            "main change\n"
+        );
+        assert_eq!(
+            git_command_output(path, ["log", "-1", "--format=%s"]),
+            "add other"
+        );
+    }
+
+    #[gpui::test]
+    async fn test_revert_merge_commit(cx: &mut TestAppContext) {
+        disable_git_global_config();
+        cx.executor().allow_parking();
+        let repo_dir = tempfile::tempdir().unwrap();
+        let path = repo_dir.path();
+        let repo = diverged_repository(path, cx);
+
+        git_command(path, ["merge", "-X", "ours", "--no-edit", "feature"]);
+        assert!(path.join("other").exists());
+        let merge = git_command_output(path, ["rev-parse", "HEAD"]);
+
+        let outcome = repo
+            .run_commit_operation(
+                CommitOperation::Revert { commit: merge },
+                commit_operation_env(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(outcome, CommitOperationOutcome::Done);
+        assert!(!path.join("other").exists());
+        assert_eq!(
+            fs::read_to_string(path.join("file")).unwrap(),
+            "main change\n"
+        );
+    }
+
+    #[gpui::test]
+    async fn test_create_branch_and_checkout_revision(cx: &mut TestAppContext) {
+        disable_git_global_config();
+        cx.executor().allow_parking();
+        let repo_dir = tempfile::tempdir().unwrap();
+        let path = repo_dir.path();
+        let repo = diverged_repository(path, cx);
+        let base = git_command_output(path, ["rev-parse", "main~1"]);
+
+        repo.run_commit_operation(
+            CommitOperation::CreateBranch {
+                commit: base.clone(),
+                name: "from-base".into(),
+                checkout: false,
+            },
+            commit_operation_env(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(git_command_output(path, ["rev-parse", "from-base"]), base);
+        assert_eq!(
+            git_command_output(path, ["branch", "--show-current"]),
+            "main"
+        );
+
+        let duplicate = repo
+            .run_commit_operation(
+                CommitOperation::CreateBranch {
+                    commit: base.clone(),
+                    name: "from-base".into(),
+                    checkout: true,
+                },
+                commit_operation_env(),
+            )
+            .await;
+        assert!(
+            duplicate.is_err(),
+            "an existing branch must not be replaced"
+        );
+
+        repo.run_commit_operation(
+            CommitOperation::CreateBranch {
+                commit: base.clone(),
+                name: "checked-out".into(),
+                checkout: true,
+            },
+            commit_operation_env(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            git_command_output(path, ["branch", "--show-current"]),
+            "checked-out"
+        );
+
+        repo.run_commit_operation(
+            CommitOperation::CheckoutRevision {
+                commit: git_command_output(path, ["rev-parse", "main"]),
+            },
+            commit_operation_env(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(git_command_output(path, ["branch", "--show-current"]), "");
+        assert_eq!(
+            git_command_output(path, ["rev-parse", "HEAD"]),
+            git_command_output(path, ["rev-parse", "main"])
+        );
+    }
+
+    #[gpui::test]
+    async fn test_reset_keep_and_hard(cx: &mut TestAppContext) {
+        disable_git_global_config();
+        cx.executor().allow_parking();
+        let repo_dir = tempfile::tempdir().unwrap();
+        let path = repo_dir.path();
+        let repo = diverged_repository(path, cx);
+        let base = git_command_output(path, ["rev-parse", "main~1"]);
+
+        fs::write(path.join("untouched"), "local\n").unwrap();
+        git_command(path, ["add", "untouched"]);
+        repo.reset(base.clone(), ResetMode::Keep, commit_operation_env())
+            .await
+            .unwrap();
+        assert_eq!(git_command_output(path, ["rev-parse", "HEAD"]), base);
+        assert_eq!(fs::read_to_string(path.join("file")).unwrap(), "base\n");
+        assert!(path.join("untouched").exists());
+
+        fs::write(path.join("file"), "local edit\n").unwrap();
+        repo.reset(base, ResetMode::Hard, commit_operation_env())
+            .await
+            .unwrap();
+        assert_eq!(fs::read_to_string(path.join("file")).unwrap(), "base\n");
+    }
+
     /// A branch whose name also names a path in the working tree - `docs/rewrite` in a
     /// repository that also has a `docs/rewrite` directory - made git reject the revision
     /// as ambiguous, so the git panel's History tab reported "Failed to load commit
@@ -5756,6 +6102,7 @@ mod tests {
         for source in [
             LogSource::All,
             LogSource::Branch("docs/rewrite".into()),
+            LogSource::Branches(vec!["main".into(), "feature".into()]),
             LogSource::Sha(Oid::from_str("0000000000000000000000000000000000000000").unwrap()),
         ] {
             let args = source.get_args();
@@ -5890,6 +6237,15 @@ mod tests {
         assert!(
             msg.contains("has only 2 lines"),
             "expected git's line range error, got: {msg}"
+        );
+    }
+
+    #[test]
+    fn test_multiple_branches_are_passed_as_revisions() {
+        let source = LogSource::Branches(vec!["main".into(), "feature".into()]);
+        assert_eq!(
+            source.get_args(),
+            ["--ignore-missing", "main", "feature", "--"]
         );
     }
 

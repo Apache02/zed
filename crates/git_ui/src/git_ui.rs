@@ -42,6 +42,7 @@ pub mod branch_diff;
 pub mod branch_picker;
 mod commit_context_menu;
 mod commit_modal;
+mod commit_operations;
 pub mod commit_tooltip;
 pub mod commit_view;
 mod conflict_view;
@@ -1701,12 +1702,9 @@ mod view_commit_tests {
             )
         });
 
-        context_menu.update_in(cx, |menu, window, cx| {
-            menu.select_first(&menu::SelectFirst, window, cx);
-            menu.select_next(&menu::SelectNext, window, cx);
-            menu.select_next(&menu::SelectNext, window, cx);
-            menu.confirm(&Confirm, window, cx);
-        });
+        // View Diff, Copy SHA, Show in Git Graph, Checkout Revision, New Branch…, Create Tag…;
+        // the disabled Copy Tag is skipped.
+        confirm_menu_entry(&context_menu, 5, cx);
 
         let modal = workspace
             .update(cx, |workspace, _, cx| {
@@ -1734,5 +1732,117 @@ mod view_commit_tests {
             })
             .expect("fake git state should exist");
         assert_eq!(tagged_commit, Some(selected_commit.to_string()));
+    }
+
+    fn confirm_menu_entry(
+        context_menu: &Entity<ContextMenu>,
+        selectable_entries_to_skip: usize,
+        cx: &mut VisualTestContext,
+    ) {
+        context_menu.update_in(cx, |menu, window, cx| {
+            menu.select_first(&menu::SelectFirst, window, cx);
+            for _ in 0..selectable_entries_to_skip {
+                menu.select_next(&menu::SelectNext, window, cx);
+            }
+            menu.confirm(&Confirm, window, cx);
+        });
+    }
+
+    #[gpui::test]
+    async fn test_new_branch_from_commit_context_menu(cx: &mut TestAppContext) {
+        init_test(cx);
+        let fs = setup_git_repo(cx).await;
+        let head = Oid::try_from("abcdef1234567890abcdef1234567890abcdef12")
+            .expect("HEAD SHA should be valid");
+        let selected_commit = Oid::try_from("1234567890abcdef1234567890abcdef12345678")
+            .expect("selected commit SHA should be valid");
+        fs.set_head_for_repo(Path::new("/root/project/.git"), &[], head.to_string());
+        let (_project, workspace) = create_test_workspace(fs.clone(), cx).await;
+        let cx = &mut VisualTestContext::from_window(*workspace, cx);
+        cx.executor().run_until_parked();
+
+        let (repository, focus_handle, workspace_handle) = workspace
+            .update(cx, |workspace, _, cx| {
+                let repository = workspace
+                    .project()
+                    .read(cx)
+                    .active_repository(cx)
+                    .expect("active repository should exist");
+                (repository, workspace.focus_handle(cx), cx.weak_entity())
+            })
+            .expect("workspace should exist");
+        let open_new_branch_modal = |cx: &mut VisualTestContext| {
+            let context_menu = cx.update(|window, cx| {
+                commit_context_menu::commit_context_menu(
+                    commit_context_menu::CommitContextMenuData {
+                        sha: selected_commit,
+                        tag_names: Vec::new(),
+                    },
+                    commit_context_menu::CommitContextMenuSource::GitGraph,
+                    None,
+                    focus_handle.clone(),
+                    None,
+                    Some(repository.downgrade()),
+                    workspace_handle.clone(),
+                    window,
+                    cx,
+                )
+            });
+            // View Diff, Copy SHA, Checkout Revision, New Branch…
+            confirm_menu_entry(&context_menu, 3, cx);
+            workspace
+                .update(cx, |workspace, _, cx| {
+                    workspace.active_modal::<commit_operations::NewBranchModal>(cx)
+                })
+                .expect("workspace should exist")
+                .expect("new branch modal should be open")
+        };
+
+        let modal = open_new_branch_modal(cx);
+        modal.update_in(cx, |modal, window, cx| {
+            modal.editor.update(cx, |editor, cx| {
+                editor.set_text("topic", window, cx);
+            });
+            modal.checkout = false;
+            modal.confirm(&Confirm, window, cx);
+        });
+        cx.run_until_parked();
+
+        let has_topic = fs
+            .with_git_state(Path::new("/root/project/.git"), false, |state| {
+                state.branches.contains("topic")
+            })
+            .expect("fake git state should exist");
+        assert!(has_topic);
+        let modal_is_open = workspace
+            .update(cx, |workspace, _, cx| {
+                workspace
+                    .active_modal::<commit_operations::NewBranchModal>(cx)
+                    .is_some()
+            })
+            .expect("workspace should exist");
+        assert!(!modal_is_open, "the dialog closes once the branch exists");
+
+        let modal = open_new_branch_modal(cx);
+        modal.update_in(cx, |modal, window, cx| {
+            modal.editor.update(cx, |editor, cx| {
+                editor.set_text("topic", window, cx);
+            });
+            modal.confirm(&Confirm, window, cx);
+        });
+        cx.run_until_parked();
+
+        assert!(
+            modal.read_with(cx, |modal, _| modal.error.is_some()),
+            "a taken name is reported in the dialog"
+        );
+        let modal_is_open = workspace
+            .update(cx, |workspace, _, cx| {
+                workspace
+                    .active_modal::<commit_operations::NewBranchModal>(cx)
+                    .is_some()
+            })
+            .expect("workspace should exist");
+        assert!(modal_is_open, "the dialog stays open to correct the name");
     }
 }
