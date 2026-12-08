@@ -1521,7 +1521,30 @@ fn resolve_file_history_target(
     let (repo, repo_path) = git_store
         .read(cx)
         .repository_and_path_for_project_path(&project_path, cx)?;
+    if !may_have_history(workspace, &project_path, &repo, &repo_path, cx) {
+        return None;
+    }
     Some((repo.read(cx).id, LogSource::Path(repo_path)))
+}
+
+/// Ignored and untracked files have never been committed, so there is no history to show.
+fn may_have_history(
+    workspace: &Workspace,
+    project_path: &ProjectPath,
+    repo: &Entity<Repository>,
+    repo_path: &RepoPath,
+    cx: &App,
+) -> bool {
+    let is_ignored = workspace
+        .project()
+        .read(cx)
+        .worktree_for_id(project_path.worktree_id, cx)
+        .is_some_and(|worktree| worktree.read(cx).is_path_ignored(&project_path.path));
+    let is_untracked = repo
+        .read(cx)
+        .status_for_path(repo_path)
+        .is_some_and(|entry| entry.status.is_untracked());
+    !is_ignored && !is_untracked
 }
 
 /// Resolves a `git::FileHistoryForSelection` target from the active editor's
@@ -1555,6 +1578,9 @@ fn resolve_selection_history_target(
     let (repo, repo_path) = git_store
         .read(cx)
         .repository_and_path_for_project_path(&project_path, cx)?;
+    if !may_have_history(workspace, &project_path, &repo, &repo_path, cx) {
+        return None;
+    }
     Some(PendingSelectionHistoryTarget::Ready {
         repo_id: repo.read(cx).id,
         repo_path,
@@ -8094,6 +8120,83 @@ mod tests {
                 .expect("git graph should remain open");
             assert_eq!(graph.read(cx).graph_data.commits.len(), 1);
         });
+    }
+
+    #[gpui::test]
+    async fn test_history_actions_need_a_committed_file(cx: &mut TestAppContext) {
+        init_test(cx);
+
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree(
+            Path::new(util::path!("/project")),
+            json!({
+                ".git": {},
+                ".gitignore": "ignored.rs\n",
+                "tracked.rs": "fn tracked() {}\n",
+                "untracked.rs": "fn untracked() {}\n",
+                "ignored.rs": "fn ignored() {}\n",
+            }),
+        )
+        .await;
+        fs.set_head_and_index_for_repo(
+            Path::new(util::path!("/project/.git")),
+            &[
+                (".gitignore", "ignored.rs\n".to_string()),
+                ("tracked.rs", "fn tracked() {}\n".to_string()),
+            ],
+        );
+
+        let project = Project::test(fs.clone(), [Path::new(util::path!("/project"))], cx).await;
+        cx.run_until_parked();
+        let workspace_window = cx.add_window(|window, cx| {
+            workspace::MultiWorkspace::test_new(project.clone(), window, cx)
+        });
+        let workspace = workspace_window
+            .read_with(cx, |multi, _| multi.workspace().clone())
+            .expect("workspace should exist");
+        let worktree_id = project.read_with(cx, |project, cx| {
+            project
+                .worktrees(cx)
+                .next()
+                .expect("project should have a worktree")
+                .read(cx)
+                .id()
+        });
+
+        for (path, has_history) in [
+            ("tracked.rs", true),
+            ("untracked.rs", false),
+            ("ignored.rs", false),
+        ] {
+            let open = workspace_window
+                .update(cx, |_, window, cx| {
+                    workspace.update(cx, |workspace, cx| {
+                        let project_path = ProjectPath {
+                            worktree_id,
+                            path: util::rel_path::rel_path(path).into(),
+                        };
+                        workspace.open_path(project_path, None, true, window, cx)
+                    })
+                })
+                .expect("workspace window should be available");
+            open.await.expect("file should open");
+            cx.run_until_parked();
+
+            workspace_window
+                .update(cx, |_, window, cx| {
+                    assert_eq!(
+                        window.is_action_available(&git::FileHistory, cx),
+                        has_history,
+                        "file history for {path}"
+                    );
+                    assert_eq!(
+                        window.is_action_available(&git::FileHistoryForSelection, cx),
+                        has_history,
+                        "selection history for {path}"
+                    );
+                })
+                .expect("workspace window should be available");
+        }
     }
 
     #[gpui::test]
