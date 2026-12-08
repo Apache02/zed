@@ -719,6 +719,7 @@ pub enum LogSource {
     #[default]
     All,
     Branch(SharedString),
+    Branches(Vec<SharedString>),
     Sha(Oid),
     Path(RepoPath),
     /// History for a line range within a file. Uses
@@ -739,7 +740,9 @@ impl LogSource {
     pub fn path(&self) -> Option<&RepoPath> {
         match self {
             LogSource::Path(path) | LogSource::Selection { path, .. } => Some(path),
-            LogSource::All | LogSource::Branch(_) | LogSource::Sha(_) => None,
+            LogSource::All | LogSource::Branch(_) | LogSource::Branches(_) | LogSource::Sha(_) => {
+                None
+            }
         }
     }
 
@@ -752,7 +755,15 @@ impl LogSource {
                 Cow::Borrowed("--tags"),
                 Cow::Borrowed("HEAD"),
             ],
-            LogSource::Branch(branch) => vec![Cow::Borrowed(branch.as_str())],
+            // A branch filter restored from a previous session may name a branch that has
+            // since been deleted; git would otherwise fail the whole log.
+            LogSource::Branch(branch) => vec![
+                Cow::Borrowed("--ignore-missing"),
+                Cow::Borrowed(branch.as_str()),
+            ],
+            LogSource::Branches(branches) => std::iter::once(Cow::Borrowed("--ignore-missing"))
+                .chain(branches.iter().map(|branch| Cow::Borrowed(branch.as_ref())))
+                .collect(),
             LogSource::Sha(oid) => vec![Cow::Owned(oid.to_string())],
             LogSource::Path(path) => vec![
                 Cow::Borrowed("--follow"),
@@ -5756,6 +5767,7 @@ mod tests {
         for source in [
             LogSource::All,
             LogSource::Branch("docs/rewrite".into()),
+            LogSource::Branches(vec!["main".into(), "feature".into()]),
             LogSource::Sha(Oid::from_str("0000000000000000000000000000000000000000").unwrap()),
         ] {
             let args = source.get_args();
@@ -5890,6 +5902,15 @@ mod tests {
         assert!(
             msg.contains("has only 2 lines"),
             "expected git's line range error, got: {msg}"
+        );
+    }
+
+    #[test]
+    fn test_multiple_branches_are_passed_as_revisions() {
+        let source = LogSource::Branches(vec!["main".into(), "feature".into()]);
+        assert_eq!(
+            source.get_args(),
+            ["--ignore-missing", "main", "feature", "--"]
         );
     }
 

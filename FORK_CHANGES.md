@@ -23,6 +23,16 @@ update this file in the same branch. The exact commits are in `git log upstream-
   - Added here: this action and "View File History" are unavailable in ignored and
     untracked files, which have no history.
 
+## Git Graph
+
+- Branch filter in the graph toolbar: a searchable list of local and remote branches where
+  several can be checked; the graph then shows only commits reachable from them. The filter
+  is kept with the graph tab, and a `×` button shows all branches again.
+  - Taken from [zed-industries/zed#63851](https://github.com/zed-industries/zed/pull/63851)
+    by Viacheslav Solomin, open upstream.
+  - Added here: "Show Only This Branch" in the context menu of a branch label; branches that
+    no longer exist are skipped, and when none is left the graph shows all branches.
+
 ## Search Everywhere
 
 - One picker for classes, files, symbols, actions and text, with tabs to narrow the scope

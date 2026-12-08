@@ -754,6 +754,9 @@ message GetCommitDataResponse {
 }
 
 message GitLogSourceAll {}
+message GitLogSourceBranches {
+  repeated string branches = 1;
+}
 
 message GitLogSourceSelection {
   string path = 1;
@@ -768,6 +771,7 @@ message GitLogSource {
     string sha = 3;
     string path = 4;
     GitLogSourceSelection selection = 5;
+    GitLogSourceBranches branches = 6;
   }
 }
 
