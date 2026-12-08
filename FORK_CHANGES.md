@@ -31,6 +31,9 @@ update this file in the same branch. The exact commits are in `git log upstream-
   get no preview.
   - Taken from [zed-industries/zed#66593](https://github.com/zed-industries/zed/pull/66593)
     by makivlach, closed upstream.
+  - Changed here: only words in code spans and code blocks are looked up, not prose; a
+    long doc comment is cut so the declaration line stays visible; text in the preview
+    can be selected without jumping away.
 
 ## Git Graph
 

@@ -77,25 +77,32 @@ pub struct HoveredWord {
     pub source_range: Range<usize>,
     /// Mouse position in window coordinates.
     pub position: Point<Pixels>,
+    /// Whether the identifier is inside an inline code span or a code block.
+    pub in_code: bool,
 }
 
 /// Returns the byte range of the identifier (`[A-Za-z_][A-Za-z0-9_]*`, plus
-/// non-ASCII letters) touching `ix` in `source`, if any.
-pub fn identifier_at(source: &str, ix: usize) -> Option<Range<usize>> {
-    let is_ident = |c: char| c.is_alphanumeric() || c == '_';
-    if ix > source.len() || !source.is_char_boundary(ix) {
+/// non-ASCII letters) containing the character that starts at `index` in
+/// `source`, if any.
+pub fn identifier_at(source: &str, index: usize) -> Option<Range<usize>> {
+    let is_identifier_char = |character: char| character.is_alphanumeric() || character == '_';
+    if !source.is_char_boundary(index) {
         return None;
     }
-    let start = source[..ix]
+    let character = source[index..].chars().next()?;
+    if !is_identifier_char(character) {
+        return None;
+    }
+    let start = source[..index]
         .char_indices()
         .rev()
-        .take_while(|(_, c)| is_ident(*c))
+        .take_while(|(_, character)| is_identifier_char(*character))
         .last()
-        .map_or(ix, |(i, _)| i);
-    let end = source[ix..]
+        .map_or(index, |(offset, _)| offset);
+    let end = source[index..]
         .char_indices()
-        .find(|(_, c)| !is_ident(*c))
-        .map_or(source.len(), |(i, _)| ix + i);
+        .find(|(_, character)| !is_identifier_char(*character))
+        .map_or(source.len(), |(offset, _)| index + offset);
     let first = source[start..end].chars().next()?;
     (first.is_alphabetic() || first == '_').then_some(start..end)
 }
@@ -1640,6 +1647,31 @@ impl ParsedMarkdown {
         &self.events
     }
 
+    /// Whether `source_index` falls inside an inline code span or a code block.
+    pub fn is_code_at(&self, source_index: usize) -> bool {
+        let mut code_block_depth = 0usize;
+        for (range, event) in self.events.iter() {
+            match event {
+                MarkdownEvent::Start(MarkdownTag::CodeBlock { .. }) => code_block_depth += 1,
+                MarkdownEvent::End(MarkdownTagEnd::CodeBlock) => {
+                    code_block_depth = code_block_depth.saturating_sub(1)
+                }
+                MarkdownEvent::Code | MarkdownEvent::SubstitutedCode(_) => {
+                    if range.contains(&source_index) {
+                        return true;
+                    }
+                }
+                MarkdownEvent::Text | MarkdownEvent::SubstitutedText(_) => {
+                    if code_block_depth > 0 && range.contains(&source_index) {
+                        return true;
+                    }
+                }
+                _ => {}
+            }
+        }
+        false
+    }
+
     /// The source offset of the first block that renders anything. Leading blank lines and
     /// HTML blocks that render nothing (such as a comment) come before it, so this is the
     /// block that sits at the top of the rendered markdown.
@@ -2711,6 +2743,7 @@ impl MarkdownElement {
                             let range = identifier_at(&markdown.source, source_index)?;
                             Some(HoveredWord {
                                 text: markdown.source[range.clone()].to_string().into(),
+                                in_code: markdown.parsed_markdown.is_code_at(range.start),
                                 source_range: range,
                                 position: event.position,
                             })
@@ -10208,15 +10241,18 @@ mod identifier_at_tests {
     #[test]
     fn finds_identifier_around_index() {
         let source = "let x: HashMap<String, u32>";
-        let at = |ix| identifier_at(source, ix).map(|range| &source[range]);
+        let at = |index| identifier_at(source, index).map(|range| &source[range]);
         assert_eq!(at(7), Some("HashMap"));
         assert_eq!(at(10), Some("HashMap"));
-        // Right after the identifier still counts as touching it.
-        assert_eq!(at(14), Some("HashMap"));
+        assert_eq!(at(13), Some("HashMap"));
+        // Punctuation and spaces right after an identifier are not part of it.
+        assert_eq!(at(14), None);
+        assert_eq!(at(6), None);
         assert_eq!(at(15), Some("String"));
         assert_eq!(at(25), Some("u32"));
-        assert_eq!(at(5), Some("x"));
-        assert_eq!(at(6), None);
+        assert_eq!(at(4), Some("x"));
+        assert_eq!(at(5), None);
+        assert_eq!(at(source.len()), None);
     }
 
     #[test]
@@ -10227,5 +10263,20 @@ mod identifier_at_tests {
         assert_eq!(&source[range], "Žluťoučký");
         // Not on a char boundary.
         assert_eq!(identifier_at(source, 5), None);
+    }
+
+    #[test]
+    fn detects_code_spans_and_code_blocks() {
+        let source = "Returns a `Foo` value.\n\n```rust\nstruct Bar;\n```\n";
+        let parsed = super::parse_markdown_with_options(source, false, false, false);
+        let parsed = super::ParsedMarkdown {
+            events: std::sync::Arc::from(parsed.events),
+            ..Default::default()
+        };
+        let index_of = |needle: &str| source.find(needle).unwrap();
+        assert!(!parsed.is_code_at(index_of("Returns")));
+        assert!(parsed.is_code_at(index_of("Foo")));
+        assert!(!parsed.is_code_at(index_of("value")));
+        assert!(parsed.is_code_at(index_of("Bar")));
     }
 }
