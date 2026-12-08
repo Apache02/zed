@@ -1,5 +1,9 @@
-use crate::{commit_view::CommitView, create_tag_at_commit};
-use git::Oid;
+use crate::{
+    commit_operations::{NewBranchModal, ResetModal, run_commit_operation},
+    commit_view::CommitView,
+    create_tag_at_commit,
+};
+use git::{Oid, repository::CommitOperation};
 use gpui::{
     Action, ClipboardItem, Entity, FocusHandle, KeyContext, SharedString, WeakEntity, Window,
     actions,
@@ -55,6 +59,14 @@ pub(crate) fn commit_context_menu(
         &workspace,
         cx,
     );
+    let is_head_commit = repository
+        .as_ref()
+        .and_then(WeakEntity::upgrade)
+        .and_then(|repository| {
+            let head_sha = repository.read(cx).head_commit.as_ref()?.sha.clone();
+            Some(head_sha.as_ref() == sha.to_string())
+        })
+        .unwrap_or(false);
     let header = match &ref_name {
         Some(ref_name) => format!("Ref {ref_name}"),
         None => format!("Commit {sha_short}"),
@@ -136,6 +148,45 @@ pub(crate) fn commit_context_menu(
                     }
                 })
             })
+            .when(source == CommitContextMenuSource::GitPanel, |menu| {
+                menu.entry("Show in Git Graph", None, move |window, cx| {
+                    window.dispatch_action(
+                        Box::new(crate::git_graph::OpenAtCommit {
+                            sha: sha.to_string(),
+                        }),
+                        cx,
+                    );
+                })
+            })
+            .separator()
+            .item(
+                ContextMenuEntry::new("Checkout Revision")
+                    .disabled(is_head_commit)
+                    .handler(commit_operation_handler(
+                        CommitOperation::CheckoutRevision {
+                            commit: sha.to_string(),
+                        },
+                        &repository,
+                        &workspace,
+                    )),
+            )
+            .entry("New Branch…", None, {
+                let repository = repository.clone();
+                let workspace = workspace.clone();
+                move |window, cx| {
+                    let Some(repository) = repository.as_ref().and_then(WeakEntity::upgrade) else {
+                        return;
+                    };
+                    let workspace_handle = workspace.clone();
+                    workspace
+                        .update(cx, |workspace, cx| {
+                            workspace.toggle_modal(window, cx, |window, cx| {
+                                NewBranchModal::new(sha, repository, workspace_handle, window, cx)
+                            });
+                        })
+                        .log_err();
+                }
+            })
             .entry("Create Tag…", None, {
                 let repository = repository.clone();
                 let workspace = workspace.clone();
@@ -150,15 +201,45 @@ pub(crate) fn commit_context_menu(
                         .log_err();
                 }
             })
-            .when(source == CommitContextMenuSource::GitPanel, |menu| {
-                menu.entry("Show in Git Graph", None, move |window, cx| {
-                    window.dispatch_action(
-                        Box::new(crate::git_graph::OpenAtCommit {
-                            sha: sha.to_string(),
-                        }),
-                        cx,
-                    );
-                })
+            .separator()
+            .item(
+                ContextMenuEntry::new("Cherry-Pick")
+                    .disabled(is_head_commit)
+                    .handler(commit_operation_handler(
+                        CommitOperation::CherryPick {
+                            commit: sha.to_string(),
+                        },
+                        &repository,
+                        &workspace,
+                    )),
+            )
+            .entry(
+                "Revert Commit",
+                None,
+                commit_operation_handler(
+                    CommitOperation::Revert {
+                        commit: sha.to_string(),
+                    },
+                    &repository,
+                    &workspace,
+                ),
+            )
+            .entry("Reset Current Branch to Here…", None, {
+                let repository = repository.clone();
+                let workspace = workspace.clone();
+                move |window, cx| {
+                    let Some(repository) = repository.as_ref().and_then(WeakEntity::upgrade) else {
+                        return;
+                    };
+                    let workspace_handle = workspace.clone();
+                    workspace
+                        .update(cx, |workspace, cx| {
+                            workspace.toggle_modal(window, cx, |_, cx| {
+                                ResetModal::new(sha, repository, workspace_handle, cx)
+                            });
+                        })
+                        .log_err();
+                }
             })
             .map(|mut menu| {
                 menu = menu.separator().header("Custom Commands");
@@ -198,6 +279,21 @@ pub(crate) fn commit_context_menu(
                 menu
             })
     })
+}
+
+fn commit_operation_handler(
+    operation: CommitOperation,
+    repository: &Option<WeakEntity<Repository>>,
+    workspace: &WeakEntity<Workspace>,
+) -> impl Fn(&mut Window, &mut App) + 'static {
+    let repository = repository.clone();
+    let workspace = workspace.clone();
+    move |window, cx| {
+        let Some(repository) = repository.as_ref().and_then(WeakEntity::upgrade) else {
+            return;
+        };
+        run_commit_operation(operation.clone(), repository, workspace.clone(), window, cx);
+    }
 }
 
 pub(crate) fn git_task_context(
