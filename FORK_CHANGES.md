@@ -44,6 +44,18 @@ update this file in the same branch. The exact commits are in `git log upstream-
     by Viacheslav Solomin, open upstream.
   - Added here: "Show Only This Branch" in the context menu of a branch label; branches that
     no longer exist are skipped, and when none is left the graph shows all branches.
+- User, Date and Paths filters next to the branch filter, as in JetBrains IDEs. They combine
+  with each other and with the branch filter, and are kept with the graph tab.
+  - User: the authors of the history, the current user first and then by commit count; several
+    can be checked. Not shown in remote projects, which have no request to list authors.
+  - Date: Last 24 Hours / 7 Days / 30 Days / Year, or Since and Until in any form git reads,
+    such as `2026-11-01` or `2 weeks ago`; presets stay relative after a restart.
+  - Paths: the project's files and folders; several can be checked.
+  - Hidden commits are collapsed: each shown commit is linked to its nearest shown ancestors,
+    so the graph stays connected (`git log --author` alone would leave the lines broken).
+    A filtered graph loads at once instead of streaming.
+  - Written here. Upstream has only Discussions (#59144, #66834); an `author:` search query,
+    zed-industries/zed#61443, was closed. `GitLogSource` gains a `filtered` oneof field (7).
 - The commit context menu, in the Git Graph and in the Git panel's history, runs git on the
   commit, as in JetBrains IDEs: Checkout Revision (detached HEAD), New Branch… (optionally
   checked out), Cherry-Pick, Revert Commit, and Reset Current Branch to Here… with Soft, Mixed,

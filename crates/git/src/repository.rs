@@ -766,6 +766,62 @@ pub enum LogSource {
         start_line: u32,
         end_line: u32,
     },
+    /// The commits of `source` that match every condition of `filter`. Each shown
+    /// commit's parents are rewritten to its nearest shown ancestors, so the graph
+    /// stays connected.
+    Filtered {
+        source: Box<LogSource>,
+        filter: LogFilter,
+    },
+}
+
+/// Conditions a commit must meet to be shown, all of them at once.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub struct LogFilter {
+    /// `Name <email>` identities; a commit by any of them matches.
+    pub authors: Vec<SharedString>,
+    /// Any date git accepts, such as `2026-11-01` or `2 weeks ago`.
+    pub since: Option<SharedString>,
+    pub until: Option<SharedString>,
+    /// A commit matches when it changes any of these paths.
+    pub paths: Vec<RepoPath>,
+}
+
+impl LogFilter {
+    pub fn is_empty(&self) -> bool {
+        self.authors.is_empty()
+            && self.since.is_none()
+            && self.until.is_none()
+            && self.paths.is_empty()
+    }
+
+    fn revision_args(&self) -> Vec<Cow<'_, str>> {
+        let mut args = Vec::new();
+        if !self.authors.is_empty() {
+            // Identities contain `.` and `+`, which `--author` would read as a regex.
+            args.push(Cow::Borrowed("--fixed-strings"));
+            args.extend(
+                self.authors
+                    .iter()
+                    .map(|author| Cow::Owned(format!("--author={author}"))),
+            );
+        }
+        if let Some(since) = &self.since {
+            args.push(Cow::Owned(format!("--since={since}")));
+        }
+        if let Some(until) = &self.until {
+            args.push(Cow::Owned(format!("--until={until}")));
+        }
+        args
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LogAuthor {
+    /// `Name <email>`, as `LogFilter::authors` takes it.
+    pub identity: SharedString,
+    pub commit_count: usize,
+    pub is_current_user: bool,
 }
 
 impl LogSource {
@@ -776,14 +832,56 @@ impl LogSource {
     pub fn path(&self) -> Option<&RepoPath> {
         match self {
             LogSource::Path(path) | LogSource::Selection { path, .. } => Some(path),
-            LogSource::All | LogSource::Branch(_) | LogSource::Branches(_) | LogSource::Sha(_) => {
-                None
+            LogSource::All
+            | LogSource::Branch(_)
+            | LogSource::Branches(_)
+            | LogSource::Sha(_)
+            | LogSource::Filtered { .. } => None,
+        }
+    }
+
+    /// The source without its filter.
+    pub fn unfiltered(&self) -> &LogSource {
+        match self {
+            LogSource::Filtered { source, .. } => source,
+            source => source,
+        }
+    }
+
+    pub fn filter(&self) -> Option<&LogFilter> {
+        match self {
+            LogSource::Filtered { filter, .. } => Some(filter),
+            _ => None,
+        }
+    }
+
+    /// Replaces the filter of this source; an empty filter removes it.
+    pub fn with_filter(&self, filter: LogFilter) -> LogSource {
+        let source = self.unfiltered().clone();
+        if filter.is_empty() {
+            source
+        } else {
+            LogSource::Filtered {
+                source: Box::new(source),
+                filter,
             }
         }
     }
 
     fn get_args(&self) -> Vec<Cow<'_, str>> {
         let mut args = match self {
+            LogSource::Filtered { source, filter } => {
+                let mut args = filter.revision_args();
+                // The unfiltered arguments end with the `--` that separates paths.
+                args.extend(source.get_args());
+                args.extend(
+                    filter
+                        .paths
+                        .iter()
+                        .map(|path| Cow::Borrowed(path.as_unix_str())),
+                );
+                return args;
+            }
             LogSource::All => vec![
                 Cow::Borrowed("--ignore-missing"), // needed in case of unborn HEAD
                 Cow::Borrowed("--branches"),
@@ -1199,6 +1297,9 @@ pub trait GitRepository: Send + Sync {
         search_args: SearchCommitArgs,
         request_tx: Sender<Oid>,
     ) -> BoxFuture<'_, Result<()>>;
+
+    /// The authors of the commits in `log_source`, those with the most commits first.
+    fn log_authors(&self, log_source: LogSource) -> BoxFuture<'_, Result<Vec<LogAuthor>>>;
 
     fn file_history_changed_files(
         &self,
@@ -3514,6 +3615,36 @@ impl GitRepository for RealGitRepository {
         let git = self.git_binary();
 
         async move {
+            if let LogSource::Filtered { source, .. } = &log_source {
+                // Connecting the shown commits needs the whole history between them, so
+                // the filtered graph arrives at once rather than streamed.
+                let shown_args = log_source.get_args();
+                let mut shown_command = vec!["log", SEARCH_COMMIT_FORMAT];
+                shown_command.extend(shown_args.iter().map(|arg| arg.as_ref()));
+                let shown: HashSet<Oid> = git
+                    .run(&shown_command)
+                    .await?
+                    .lines()
+                    .filter_map(|line| Oid::from_str(line).ok())
+                    .collect();
+                if shown.is_empty() {
+                    return Ok(());
+                }
+
+                let source_args = source.get_args();
+                let mut graph_command = vec!["log", GRAPH_COMMIT_FORMAT, log_order.as_arg()];
+                graph_command.extend(source_args.iter().map(|arg| arg.as_ref()));
+                let output = git.run(&graph_command).await?;
+                let commits = parse_initial_graph_output(output.lines());
+                for chunk in connect_shown_commits(&commits, &shown).chunks(GRAPH_CHUNK_SIZE) {
+                    if request_tx.send(chunk.to_vec()).await.is_err() {
+                        log::warn!("initial_graph_data: receiver dropped while sending commits");
+                        break;
+                    }
+                }
+                return Ok(());
+            }
+
             let log_source_args = log_source.get_args();
             let mut git_log_command = vec!["log", GRAPH_COMMIT_FORMAT, log_order.as_arg()];
             git_log_command.extend(log_source_args.iter().map(|arg| arg.as_ref()));
@@ -3637,6 +3768,47 @@ impl GitRepository for RealGitRepository {
 
             child.status().await?;
             Ok(())
+        }
+        .boxed()
+    }
+
+    fn log_authors(&self, log_source: LogSource) -> BoxFuture<'_, Result<Vec<LogAuthor>>> {
+        let git = self.git_binary();
+
+        async move {
+            let log_source_args = log_source.get_args();
+            let mut args = vec!["log", "--format=%an <%ae>"];
+            args.extend(log_source_args.iter().map(|arg| arg.as_ref()));
+            let output = git.run(&args).await?;
+
+            let mut commit_counts = HashMap::<&str, usize>::default();
+            for identity in output.lines().filter(|line| !line.is_empty()) {
+                *commit_counts.entry(identity).or_default() += 1;
+            }
+
+            let current_user = match (
+                git.run(&["config", "user.name"]).await,
+                git.run(&["config", "user.email"]).await,
+            ) {
+                (Ok(name), Ok(email)) => Some(format!("{name} <{email}>")),
+                _ => None,
+            };
+
+            let mut authors = commit_counts
+                .into_iter()
+                .map(|(identity, commit_count)| LogAuthor {
+                    is_current_user: current_user.as_deref() == Some(identity),
+                    identity: identity.to_owned().into(),
+                    commit_count,
+                })
+                .collect::<Vec<_>>();
+            authors.sort_by(|a, b| {
+                b.is_current_user
+                    .cmp(&a.is_current_user)
+                    .then(b.commit_count.cmp(&a.commit_count))
+                    .then_with(|| a.identity.cmp(&b.identity))
+            });
+            Ok(authors)
         }
         .boxed()
     }
@@ -3885,6 +4057,97 @@ fn parse_initial_graph_output<'a>(
             }))
         })
         .collect()
+}
+
+/// Keeps the `shown` commits, in their order, and gives each of them its nearest shown
+/// ancestors as parents in place of the hidden commits between them. A parent missing
+/// from `commits`, as at a shallow boundary, stays a parent of a shown commit.
+pub fn connect_shown_commits<S: std::hash::BuildHasher>(
+    commits: &[Arc<InitialGraphCommitData>],
+    shown: &HashSet<Oid, S>,
+) -> Vec<Arc<InitialGraphCommitData>> {
+    let index_of_sha: HashMap<Oid, usize> = commits
+        .iter()
+        .enumerate()
+        .map(|(index, commit)| (commit.sha, index))
+        .collect();
+    let is_hidden = |sha: &Oid| !shown.contains(sha) && index_of_sha.contains_key(sha);
+
+    // For a hidden commit: its nearest shown ancestors. Filled in on demand, since git
+    // may list a parent before its children (`--reverse`).
+    let mut shown_ancestors: Vec<Option<SmallVec<[Oid; 2]>>> = vec![None; commits.len()];
+    let mut pending = Vec::new();
+
+    let mut shown_commits = Vec::with_capacity(shown.len());
+    for commit in commits {
+        if !shown.contains(&commit.sha) {
+            continue;
+        }
+
+        for parent in &commit.parents {
+            if let Some(&parent_index) = index_of_sha.get(parent)
+                && is_hidden(parent)
+            {
+                pending.push(parent_index);
+            }
+        }
+        while let Some(&index) = pending.last() {
+            if shown_ancestors[index].is_some() {
+                pending.pop();
+                continue;
+            }
+            let parents = &commits[index].parents;
+            let unresolved_count = pending.len();
+            for parent in parents {
+                if let Some(&parent_index) = index_of_sha.get(parent)
+                    && is_hidden(parent)
+                    && shown_ancestors[parent_index].is_none()
+                {
+                    pending.push(parent_index);
+                }
+            }
+            if pending.len() > unresolved_count {
+                continue;
+            }
+
+            let mut ancestors = SmallVec::new();
+            for parent in parents {
+                if shown.contains(parent) {
+                    push_unique(&mut ancestors, *parent);
+                } else if let Some(&parent_index) = index_of_sha.get(parent) {
+                    for ancestor in shown_ancestors[parent_index].iter().flatten() {
+                        push_unique(&mut ancestors, *ancestor);
+                    }
+                }
+            }
+            shown_ancestors[index] = Some(ancestors);
+            pending.pop();
+        }
+
+        let mut parents = SmallVec::new();
+        for parent in &commit.parents {
+            match index_of_sha.get(parent) {
+                Some(&parent_index) if is_hidden(parent) => {
+                    for ancestor in shown_ancestors[parent_index].iter().flatten() {
+                        push_unique(&mut parents, *ancestor);
+                    }
+                }
+                _ => push_unique(&mut parents, *parent),
+            }
+        }
+        shown_commits.push(Arc::new(InitialGraphCommitData {
+            sha: commit.sha,
+            parents,
+            ref_names: commit.ref_names.clone(),
+        }));
+    }
+    shown_commits
+}
+
+fn push_unique<A: smallvec::Array<Item = Oid>>(oids: &mut SmallVec<A>, oid: Oid) {
+    if !oids.contains(&oid) {
+        oids.push(oid);
+    }
 }
 
 fn git_status_args(path_prefixes: &[RepoPath]) -> Vec<OsString> {
@@ -6246,6 +6509,152 @@ mod tests {
         assert_eq!(
             source.get_args(),
             ["--ignore-missing", "main", "feature", "--"]
+        );
+    }
+
+    #[test]
+    fn test_filter_conditions_come_before_revisions_and_paths_after() {
+        let source = LogSource::Branch("main".into()).with_filter(LogFilter {
+            authors: vec!["Jane Doe <jane@example.com>".into()],
+            since: Some("2 weeks ago".into()),
+            until: None,
+            paths: vec![RepoPath::new("docs").unwrap()],
+        });
+        assert_eq!(
+            source.get_args(),
+            [
+                "--fixed-strings",
+                "--author=Jane Doe <jane@example.com>",
+                "--since=2 weeks ago",
+                "--ignore-missing",
+                "main",
+                "--",
+                "docs",
+            ]
+        );
+        assert_eq!(source.unfiltered(), &LogSource::Branch("main".into()));
+        assert_eq!(
+            source.with_filter(LogFilter::default()),
+            LogSource::Branch("main".into())
+        );
+    }
+
+    fn graph_commit(sha: u8, parents: &[u8]) -> Arc<InitialGraphCommitData> {
+        let oid = |byte: u8| Oid::from_str(&format!("{byte:040x}")).unwrap();
+        Arc::new(InitialGraphCommitData {
+            sha: oid(sha),
+            parents: parents.iter().map(|parent| oid(*parent)).collect(),
+            ref_names: Vec::new(),
+        })
+    }
+
+    fn parents_by_sha(commits: &[Arc<InitialGraphCommitData>]) -> Vec<(Oid, Vec<Oid>)> {
+        commits
+            .iter()
+            .map(|commit| (commit.sha, commit.parents.to_vec()))
+            .collect()
+    }
+
+    #[test]
+    fn test_connect_shown_commits_skips_hidden_ancestors() {
+        // 1 merges 2 and 3, which both come from 4; 4 comes from 5, whose parent 6 is
+        // past a shallow boundary.
+        let commits = vec![
+            graph_commit(1, &[2, 3]),
+            graph_commit(2, &[4]),
+            graph_commit(3, &[4]),
+            graph_commit(4, &[5]),
+            graph_commit(5, &[6]),
+        ];
+        let shown: HashSet<Oid> = [1, 3, 5]
+            .iter()
+            .map(|commit| commits[*commit - 1].sha)
+            .collect();
+        let expected = parents_by_sha(&[
+            graph_commit(1, &[5, 3]),
+            graph_commit(3, &[5]),
+            graph_commit(5, &[6]),
+        ]);
+
+        assert_eq!(
+            parents_by_sha(&connect_shown_commits(&commits, &shown)),
+            expected
+        );
+
+        let mut reversed = commits;
+        reversed.reverse();
+        let mut expected_reversed = expected;
+        expected_reversed.reverse();
+        assert_eq!(
+            parents_by_sha(&connect_shown_commits(&reversed, &shown)),
+            expected_reversed
+        );
+    }
+
+    #[gpui::test]
+    async fn test_initial_graph_data_filtered_by_author(cx: &mut TestAppContext) {
+        disable_git_global_config();
+        cx.executor().allow_parking();
+
+        let repo_dir = tempfile::tempdir().unwrap();
+        git_init_repo(repo_dir.path());
+        let mut shas = Vec::new();
+        for (index, author) in [
+            "Jane Doe <jane@example.com>",
+            "Bob <bob@example.com>",
+            "Jane Doe <jane@example.com>",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            fs::write(repo_dir.path().join("file"), index.to_string()).unwrap();
+            git_command(repo_dir.path(), ["add", "."]);
+            git_command(
+                repo_dir.path(),
+                ["commit", "-m", "Change file", &format!("--author={author}")],
+            );
+            let sha: Oid = git_command_output(repo_dir.path(), ["rev-parse", "HEAD"])
+                .parse()
+                .unwrap();
+            shas.push(sha);
+        }
+
+        let repo = RealGitRepository::new(
+            &repo_dir.path().join(".git"),
+            None,
+            Some("git".into()),
+            cx.executor(),
+        )
+        .unwrap();
+
+        let authors = repo.log_authors(LogSource::All).await.unwrap();
+        assert_eq!(
+            authors
+                .iter()
+                .map(|author| (author.identity.as_ref(), author.commit_count))
+                .collect::<Vec<_>>(),
+            [
+                ("Jane Doe <jane@example.com>", 2),
+                ("Bob <bob@example.com>", 1)
+            ]
+        );
+
+        let (request_tx, request_rx) = async_channel::unbounded();
+        repo.initial_graph_data(
+            LogSource::All.with_filter(LogFilter {
+                authors: vec!["Jane Doe <jane@example.com>".into()],
+                ..LogFilter::default()
+            }),
+            LogOrder::TopoOrder,
+            request_tx,
+        )
+        .await
+        .unwrap();
+
+        let graph_data = request_rx.recv().await.unwrap();
+        assert_eq!(
+            parents_by_sha(&graph_data),
+            [(shas[2], vec![shas[0]]), (shas[0], vec![])]
         );
     }
 
