@@ -35,6 +35,15 @@ update this file in the same branch. The exact commits are in `git log upstream-
     long doc comment is cut so the declaration line stays visible; text in the preview
     can be selected without jumping away.
 
+## Editing
+
+- Duplicating a selection (`editor: duplicate selection`, `ctrl-d` in the JetBrains keymap)
+  inserts the copy before the selection, so the selection moves with the original text and
+  the duplication is visible, as in JetBrains IDEs. Whole-line duplication is unchanged.
+  - Written here, sent upstream as
+    [zed-industries/zed#68054](https://github.com/zed-industries/zed/pull/68054)
+    (fixes zed-industries/zed#46353). Drop it from this list once that is merged.
+
 ## Git Graph
 
 - Branch filter in the graph toolbar: a searchable list of local and remote branches where
