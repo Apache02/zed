@@ -7,7 +7,7 @@ use crate::{
     },
     commit_tooltip::CommitAvatar,
     commit_view::{CommitView, CommitViewOptions},
-    git_status_icon,
+    git_graph_filters, git_status_icon,
     git_timestamp::format_git_timestamp,
 };
 use buffer_diff::BufferDiffSnapshot;
@@ -17,7 +17,9 @@ use file_icons::FileIcons;
 use git::{
     BuildCommitPermalinkParams, GitHostingProviderRegistry, GitRemote, Oid, ParsedGitRemote,
     parse_git_remote_url,
-    repository::{InitialGraphCommitData, LogOrder, LogSource, RepoPath, SearchCommitArgs},
+    repository::{
+        InitialGraphCommitData, LogFilter, LogOrder, LogSource, RepoPath, SearchCommitArgs,
+    },
     status::{FileStatus, StatusCode, TrackedStatus},
 };
 use gpui::{
@@ -1795,7 +1797,8 @@ impl RefMenuEntry {
                 "Show Only This Branch",
                 None,
                 window.handler_for(git_graph, move |this, _window, cx| {
-                    this.set_log_source(LogSource::Branch(branch.clone()), cx);
+                    let source = LogSource::Branch(branch.clone()).with_filter(this.log_filter());
+                    this.set_log_source(source, cx);
                 }),
             );
         }
@@ -1878,6 +1881,51 @@ pub struct GitGraph {
     nav_history: Option<ItemNavHistory>,
 }
 
+/// Sorted, so the same choice always makes the same filter whatever the order it was
+/// picked in.
+fn toggle_value<T: Ord>(values: &mut Vec<T>, value: T) {
+    if let Some(index) = values.iter().position(|existing| *existing == value) {
+        values.remove(index);
+    } else {
+        values.push(value);
+        values.sort_unstable();
+    }
+}
+
+/// The files and folders of the project that belong to `repository`, without the
+/// ignored ones.
+fn repository_path_options(
+    repository: &Entity<Repository>,
+    workspace: &Entity<Workspace>,
+    cx: &App,
+) -> Vec<git_graph_filters::FilterOption> {
+    let repository = repository.read(cx);
+    let mut options = Vec::new();
+    for worktree in workspace.read(cx).project().read(cx).visible_worktrees(cx) {
+        let worktree = worktree.read(cx);
+        for entry in worktree.entries(false, 0) {
+            let Some(repo_path) =
+                repository.abs_path_to_repo_path(&worktree.absolutize(&entry.path))
+            else {
+                continue;
+            };
+            if repo_path.is_empty() {
+                continue;
+            }
+            options.push(git_graph_filters::FilterOption {
+                value: repo_path.as_unix_str().to_owned().into(),
+                detail: None,
+                icon: if entry.is_dir() {
+                    IconName::Folder
+                } else {
+                    IconName::File
+                },
+            });
+        }
+    }
+    options
+}
+
 fn toggled_branch_filter_source(source: &LogSource, branch: &git::repository::Branch) -> LogSource {
     let mut branches = match source {
         LogSource::Branch(current_branch) => vec![current_branch.clone()],
@@ -1945,16 +1993,29 @@ impl GitGraph {
         self.invalidate_state(cx);
     }
 
-    /// File and selection history keep their own scope, so they have no branch filter.
+    /// File and selection history keep their own scope, so they have no branch filter
+    /// and no commit filters.
     fn shows_branch_filter(&self) -> bool {
         matches!(
-            self.log_source,
+            self.log_source.unfiltered(),
             LogSource::All | LogSource::Branch(_) | LogSource::Branches(_)
         )
     }
 
     fn toggle_branch_filter(&mut self, branch: &git::repository::Branch, cx: &mut Context<Self>) {
-        let source = toggled_branch_filter_source(&self.log_source, branch);
+        let source = toggled_branch_filter_source(self.log_source.unfiltered(), branch)
+            .with_filter(self.log_filter());
+        self.set_log_source(source, cx);
+    }
+
+    fn log_filter(&self) -> LogFilter {
+        self.log_source.filter().cloned().unwrap_or_default()
+    }
+
+    fn update_log_filter(&mut self, update: impl FnOnce(&mut LogFilter), cx: &mut Context<Self>) {
+        let mut filter = self.log_filter();
+        update(&mut filter);
+        let source = self.log_source.with_filter(filter);
         self.set_log_source(source, cx);
     }
 
@@ -2319,7 +2380,9 @@ impl GitGraph {
                     self.invalidate_state(cx);
                 }
             }
-            RepositoryEvent::StashEntriesChanged if self.log_source == LogSource::All => {
+            RepositoryEvent::StashEntriesChanged
+                if self.log_source.unfiltered() == &LogSource::All =>
+            {
                 // Stash entries initial's scan id is 2, so we don't want to invalidate the graph before that
                 if repository.read(cx).scan_id > 2 {
                     self.invalidate_state(cx);
@@ -3495,54 +3558,246 @@ impl GitGraph {
         let workspace = self.workspace.clone();
         let git_graph = cx.entity();
 
+        Self::render_filter_button(
+            "git-graph-branch-filter",
+            label,
+            "Filter by Branch",
+            "Show All Branches",
+            !selected_branches.is_empty(),
+            move |window, cx| {
+                let git_graph = git_graph.clone();
+                let on_toggle: branch_picker::SelectBranchCallback = Arc::new(
+                    move |branch: git::repository::Branch, _window: &mut Window, cx: &mut App| {
+                        git_graph.update(cx, |this, cx| {
+                            this.toggle_branch_filter(&branch, cx);
+                        });
+                    },
+                );
+                Some(branch_picker::select_multiple_popover(
+                    workspace.clone(),
+                    repository.clone(),
+                    selected_branches.clone(),
+                    on_toggle,
+                    window,
+                    cx,
+                ))
+            },
+            |this, cx| {
+                let source = LogSource::All.with_filter(this.log_filter());
+                this.set_log_source(source, cx);
+            },
+            cx,
+        )
+    }
+
+    fn render_filter_button<M: gpui::ManagedView>(
+        id: &'static str,
+        label: SharedString,
+        tooltip: &'static str,
+        clear_tooltip: &'static str,
+        is_active: bool,
+        menu: impl Fn(&mut Window, &mut App) -> Option<Entity<M>> + 'static,
+        clear: impl Fn(&mut Self, &mut Context<Self>) + 'static,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         h_flex()
-            .ml_auto()
-            .gap_1()
             .child(
-                PopoverMenu::new("git-graph-branch-filter")
-                    .menu({
-                        let selected_branches = selected_branches.clone();
-                        move |window, cx| {
-                            let git_graph = git_graph.clone();
-                            let on_toggle: branch_picker::SelectBranchCallback = Arc::new(
-                                move |branch: git::repository::Branch,
-                                      _window: &mut Window,
-                                      cx: &mut App| {
-                                    git_graph.update(cx, |this, cx| {
-                                        this.toggle_branch_filter(&branch, cx);
-                                    });
-                                },
-                            );
-                            Some(branch_picker::select_multiple_popover(
-                                workspace.clone(),
-                                repository.clone(),
-                                selected_branches.clone(),
-                                on_toggle,
-                                window,
-                                cx,
-                            ))
-                        }
-                    })
+                PopoverMenu::new(SharedString::from(format!("{id}-menu")))
+                    .menu(menu)
                     .trigger_with_tooltip(
-                        Button::new("git-graph-branch-filter-trigger", label).end_icon(
-                            Icon::new(IconName::ChevronDown)
-                                .size(IconSize::XSmall)
-                                .color(Color::Muted),
-                        ),
-                        Tooltip::text("Filter by Branch"),
+                        Button::new(SharedString::from(format!("{id}-trigger")), label)
+                            .when(is_active, |button| button.color(Color::Accent))
+                            .end_icon(
+                                Icon::new(IconName::ChevronDown)
+                                    .size(IconSize::XSmall)
+                                    .color(Color::Muted),
+                            ),
+                        Tooltip::text(tooltip),
                     ),
             )
-            .when(!selected_branches.is_empty(), |this| {
+            .when(is_active, |this| {
                 this.child(
-                    IconButton::new("git-graph-branch-filter-clear", IconName::Close)
+                    IconButton::new(SharedString::from(format!("{id}-clear")), IconName::Close)
                         .shape(ui::IconButtonShape::Square)
                         .icon_size(IconSize::Small)
-                        .tooltip(Tooltip::text("Show All Branches"))
-                        .on_click(cx.listener(|this, _, _window, cx| {
-                            this.set_log_source(LogSource::All, cx);
-                        })),
+                        .tooltip(Tooltip::text(clear_tooltip))
+                        .on_click(cx.listener(move |this, _, _window, cx| clear(this, cx))),
                 )
             })
+    }
+
+    fn render_author_filter(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let authors = self.log_filter().authors;
+        let label: SharedString = match authors.as_slice() {
+            [] => "User".into(),
+            [author] => author
+                .split_once(" <")
+                .map_or(author.as_ref(), |(name, _)| name)
+                .to_owned()
+                .into(),
+            authors => format!("{} Users", authors.len()).into(),
+        };
+        let repository = self.get_repository(cx);
+        let unfiltered_source = self.log_source.unfiltered().clone();
+        let git_graph = cx.entity();
+
+        Self::render_filter_button(
+            "git-graph-author-filter",
+            label,
+            "Filter by Author",
+            "Show All Authors",
+            !authors.is_empty(),
+            move |window, cx| {
+                let options = match &repository {
+                    Some(repository) => {
+                        let authors = repository.update(cx, |repository, cx| {
+                            repository.log_authors(unfiltered_source.clone(), cx)
+                        });
+                        cx.background_spawn(async move {
+                            authors
+                                .await
+                                .log_err()
+                                .unwrap_or_default()
+                                .into_iter()
+                                .map(|author| git_graph_filters::FilterOption {
+                                    detail: Some(if author.is_current_user {
+                                        format!("me · {}", author.commit_count).into()
+                                    } else {
+                                        author.commit_count.to_string().into()
+                                    }),
+                                    value: author.identity,
+                                    icon: IconName::Person,
+                                })
+                                .collect()
+                        })
+                    }
+                    None => Task::ready(Vec::new()),
+                };
+                let git_graph = git_graph.clone();
+                Some(git_graph_filters::multi_select_picker(
+                    "Search authors…",
+                    authors.clone(),
+                    options,
+                    Arc::new(move |author, _window, cx| {
+                        git_graph.update(cx, |this, cx| {
+                            this.update_log_filter(
+                                |filter| toggle_value(&mut filter.authors, author),
+                                cx,
+                            );
+                        });
+                    }),
+                    window,
+                    cx,
+                ))
+            },
+            |this, cx| this.update_log_filter(|filter| filter.authors.clear(), cx),
+            cx,
+        )
+    }
+
+    fn render_date_filter(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let filter = self.log_filter();
+        let label: SharedString = match (&filter.since, &filter.until) {
+            (None, None) => "Date".into(),
+            (Some(since), None) => format!("Since {since}").into(),
+            (None, Some(until)) => format!("Until {until}").into(),
+            (Some(since), Some(until)) => format!("{since} – {until}").into(),
+        };
+        let git_graph = cx.entity();
+
+        Self::render_filter_button(
+            "git-graph-date-filter",
+            label,
+            "Filter by Date",
+            "Show All Dates",
+            filter.since.is_some() || filter.until.is_some(),
+            move |window, cx| {
+                let git_graph = git_graph.clone();
+                let on_apply: git_graph_filters::ApplyDateFilter =
+                    Arc::new(move |since, until, _window, cx| {
+                        git_graph.update(cx, |this, cx| {
+                            this.update_log_filter(
+                                |filter| {
+                                    filter.since = since;
+                                    filter.until = until;
+                                },
+                                cx,
+                            );
+                        });
+                    });
+                let since = filter.since.clone();
+                let until = filter.until.clone();
+                Some(cx.new(|cx| {
+                    git_graph_filters::DateFilterPopover::new(since, until, on_apply, window, cx)
+                }))
+            },
+            |this, cx| {
+                this.update_log_filter(
+                    |filter| {
+                        filter.since = None;
+                        filter.until = None;
+                    },
+                    cx,
+                )
+            },
+            cx,
+        )
+    }
+
+    fn render_path_filter(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let paths = self.log_filter().paths;
+        let label: SharedString = match paths.as_slice() {
+            [] => "Paths".into(),
+            [path] => path.as_unix_str().to_owned().into(),
+            paths => format!("{} Paths", paths.len()).into(),
+        };
+        let repository = self.get_repository(cx);
+        let workspace = self.workspace.clone();
+        let git_graph = cx.entity();
+        let checked = paths
+            .iter()
+            .map(|path| SharedString::from(path.as_unix_str().to_owned()))
+            .collect::<Vec<_>>();
+
+        Self::render_filter_button(
+            "git-graph-path-filter",
+            label,
+            "Filter by Path",
+            "Show All Paths",
+            !paths.is_empty(),
+            move |window, cx| {
+                let options = Task::ready(
+                    repository
+                        .as_ref()
+                        .zip(workspace.upgrade())
+                        .map(|(repository, workspace)| {
+                            repository_path_options(repository, &workspace, cx)
+                        })
+                        .unwrap_or_default(),
+                );
+                let git_graph = git_graph.clone();
+                Some(git_graph_filters::multi_select_picker(
+                    "Search files and folders…",
+                    checked.clone(),
+                    options,
+                    Arc::new(move |path, _window, cx| {
+                        let Some(path) = RepoPath::new(path.as_ref()).log_err() else {
+                            return;
+                        };
+                        git_graph.update(cx, |this, cx| {
+                            this.update_log_filter(
+                                |filter| toggle_value(&mut filter.paths, path),
+                                cx,
+                            );
+                        });
+                    }),
+                    window,
+                    cx,
+                ))
+            },
+            |this, cx| this.update_log_filter(|filter| filter.paths.clear(), cx),
+            cx,
+        )
     }
 
     fn render_search_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -3689,7 +3944,18 @@ impl GitGraph {
                     ),
             )
             .when(show_branch_filter, |this| {
-                this.child(self.render_branch_filter(cx))
+                this.child(
+                    h_flex()
+                        .ml_auto()
+                        .gap_1()
+                        .child(self.render_branch_filter(cx))
+                        // Only a local repository can list its authors.
+                        .when(self.git_store.read(cx).is_local(), |this| {
+                            this.child(self.render_author_filter(cx))
+                        })
+                        .child(self.render_date_filter(cx))
+                        .child(self.render_path_filter(cx)),
+                )
             })
     }
 
@@ -5031,6 +5297,8 @@ impl Render for GitGraph {
                 format!("Error loading: {}", error)
             } else if is_loading {
                 "Loading".to_string()
+            } else if self.log_source.filter().is_some() {
+                "No commits match the filters".to_string()
             } else {
                 "No commits found".to_string()
             };
@@ -5699,8 +5967,9 @@ mod persistence {
     };
     use git::{
         Oid,
-        repository::{LogOrder, LogSource, RepoPath},
+        repository::{LogFilter, LogOrder, LogSource, RepoPath},
     };
+    use util::ResultExt as _;
     use workspace::WorkspaceDb;
 
     pub struct GitGraphsDb(ThreadSafeConnection);
@@ -5744,6 +6013,22 @@ mod persistence {
     pub const LOG_SOURCE_SHA: i32 = 2;
     pub const LOG_SOURCE_PATH: i32 = 3;
     pub const LOG_SOURCE_BRANCHES: i32 = 4;
+    /// The value holds a `SerializedFilteredLogSource`, so filters need no new columns.
+    pub const LOG_SOURCE_FILTERED: i32 = 5;
+
+    #[derive(serde::Serialize, serde::Deserialize)]
+    struct SerializedFilteredLogSource {
+        source_type: i32,
+        source_value: Option<String>,
+        #[serde(default)]
+        authors: Vec<String>,
+        #[serde(default)]
+        since: Option<String>,
+        #[serde(default)]
+        until: Option<String>,
+        #[serde(default)]
+        paths: Vec<String>,
+    }
 
     pub const LOG_ORDER_DATE: i32 = 0;
     pub const LOG_ORDER_TOPO: i32 = 1;
@@ -5761,6 +6046,7 @@ mod persistence {
             // and does not roundtrip through the DB: persist it as Path history
             // so the reopened graph still shows file history.
             LogSource::Selection { .. } => LOG_SOURCE_PATH,
+            LogSource::Filtered { .. } => LOG_SOURCE_FILTERED,
         }
     }
 
@@ -5772,6 +6058,21 @@ mod persistence {
             LogSource::Sha(oid) => Some(oid.to_string()),
             LogSource::Path(path) => Some(path.as_unix_str().to_string()),
             LogSource::Selection { path, .. } => Some(path.as_unix_str().to_string()),
+            LogSource::Filtered { source, filter } => {
+                serde_json::to_string(&SerializedFilteredLogSource {
+                    source_type: serialize_log_source_type(source),
+                    source_value: serialize_log_source_value(source),
+                    authors: filter.authors.iter().map(ToString::to_string).collect(),
+                    since: filter.since.as_ref().map(ToString::to_string),
+                    until: filter.until.as_ref().map(ToString::to_string),
+                    paths: filter
+                        .paths
+                        .iter()
+                        .map(|path| path.as_unix_str().to_string())
+                        .collect(),
+                })
+                .log_err()
+            }
         }
     }
 
@@ -5785,31 +6086,51 @@ mod persistence {
     }
 
     pub fn deserialize_log_source(state: &SerializedGitGraphState) -> LogSource {
-        match state.log_source_type {
+        deserialize_log_source_parts(state.log_source_type, state.log_source_value.as_ref())
+    }
+
+    fn deserialize_log_source_parts(
+        log_source_type: Option<i32>,
+        log_source_value: Option<&String>,
+    ) -> LogSource {
+        match log_source_type {
             Some(LOG_SOURCE_ALL) => LogSource::All,
-            Some(LOG_SOURCE_BRANCH) => state
-                .log_source_value
-                .as_ref()
+            Some(LOG_SOURCE_BRANCH) => log_source_value
                 .map(|v| LogSource::Branch(v.clone().into()))
                 .unwrap_or_default(),
-            Some(LOG_SOURCE_BRANCHES) => state
-                .log_source_value
-                .as_ref()
+            Some(LOG_SOURCE_BRANCHES) => log_source_value
                 .and_then(|value| serde_json::from_str(value).ok())
                 .filter(|branches: &Vec<gpui::SharedString>| !branches.is_empty())
                 .map(LogSource::Branches)
                 .unwrap_or_default(),
-            Some(LOG_SOURCE_SHA) => state
-                .log_source_value
-                .as_ref()
+            Some(LOG_SOURCE_SHA) => log_source_value
                 .and_then(|v| Oid::from_str(v).ok())
                 .map(LogSource::Sha)
                 .unwrap_or_default(),
-            Some(LOG_SOURCE_PATH) => state
-                .log_source_value
-                .as_ref()
+            Some(LOG_SOURCE_PATH) => log_source_value
                 .and_then(|v| RepoPath::new(v).ok())
                 .map(LogSource::Path)
+                .unwrap_or_default(),
+            Some(LOG_SOURCE_FILTERED) => log_source_value
+                .and_then(|value| {
+                    serde_json::from_str::<SerializedFilteredLogSource>(value).log_err()
+                })
+                .map(|filtered| {
+                    let source = deserialize_log_source_parts(
+                        Some(filtered.source_type),
+                        filtered.source_value.as_ref(),
+                    );
+                    source.with_filter(LogFilter {
+                        authors: filtered.authors.into_iter().map(Into::into).collect(),
+                        since: filtered.since.map(Into::into),
+                        until: filtered.until.map(Into::into),
+                        paths: filtered
+                            .paths
+                            .iter()
+                            .filter_map(|path| RepoPath::new(path).log_err())
+                            .collect(),
+                    })
+                })
                 .unwrap_or_default(),
             None | Some(_) => LogSource::default(),
         }
@@ -7469,6 +7790,61 @@ mod tests {
         cx.run_until_parked();
     }
 
+    #[gpui::test]
+    async fn test_author_filter_connects_the_shown_commits(cx: &mut TestAppContext) {
+        init_test(cx);
+        let fs = FakeFs::new(cx.executor());
+        let history = [test_oid(1), test_oid(2), test_oid(3), test_oid(4)];
+        let (project, git_graph, cx) = open_git_graph_with_history(&fs, &history, cx).await;
+
+        let jane = "Jane <jane@example.com>";
+        fs.set_commit_data(
+            Path::new("/project/.git"),
+            history.iter().enumerate().map(|(index, sha)| {
+                let (author_name, author_email) = if index % 2 == 0 {
+                    ("Jane", "jane@example.com")
+                } else {
+                    ("Bob", "bob@example.com")
+                };
+                (
+                    CommitData {
+                        sha: *sha,
+                        parents: history.get(index + 1).copied().into_iter().collect(),
+                        author_name: author_name.into(),
+                        author_email: author_email.into(),
+                        commit_timestamp: 0,
+                        subject: "Subject".into(),
+                        message: "Message".into(),
+                    },
+                    false,
+                )
+            }),
+        );
+
+        git_graph.update(cx, |graph, cx| {
+            graph.update_log_filter(|filter| filter.authors = vec![jane.into()], cx);
+        });
+        reload_git_graph(&project, &git_graph, cx).await;
+
+        git_graph.read_with(&*cx, |graph, _| {
+            let rows = graph
+                .graph_data
+                .commits
+                .iter()
+                .map(|commit| (commit.data.sha, commit.data.parents.to_vec()))
+                .collect::<Vec<_>>();
+            assert_eq!(
+                rows,
+                [(history[0], vec![history[2]]), (history[2], Vec::new())]
+            );
+        });
+
+        git_graph.update(cx, |graph, cx| {
+            graph.update_log_filter(|filter| filter.authors.clear(), cx);
+            assert_eq!(graph.log_source, LogSource::All);
+        });
+    }
+
     fn selected_row_sha(graph: &GitGraph) -> Option<Oid> {
         let index = graph.selected_entry_idx?;
         Some(graph.graph_data.commits.get(index)?.data.sha)
@@ -8456,6 +8832,23 @@ mod tests {
         assert_eq!(
             persistence::deserialize_log_source(&empty_branches_state),
             LogSource::All
+        );
+
+        let filtered =
+            LogSource::Branches(vec!["main".into(), "feature".into()]).with_filter(LogFilter {
+                authors: vec!["Jane Doe <jane@example.com>".into()],
+                since: Some("2 weeks ago".into()),
+                until: Some("2026-12-01".into()),
+                paths: vec![RepoPath::new("docs").unwrap()],
+            });
+        let filtered_state = SerializedGitGraphState {
+            log_source_type: Some(persistence::serialize_log_source_type(&filtered)),
+            log_source_value: persistence::serialize_log_source_value(&filtered),
+            ..Default::default()
+        };
+        assert_eq!(
+            persistence::deserialize_log_source(&filtered_state),
+            filtered
         );
 
         let sha_state = SerializedGitGraphState {

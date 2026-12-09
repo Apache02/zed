@@ -791,6 +791,14 @@ message GitLogSourceSelection {
   uint32 end_line = 3;
 }
 
+message GitLogSourceFiltered {
+  GitLogSource source = 1;
+  repeated string authors = 2;
+  optional string since = 3;
+  optional string until = 4;
+  repeated string paths = 5;
+}
+
 message GitLogSource {
   oneof source {
     GitLogSourceAll all = 1;
@@ -799,6 +807,7 @@ message GitLogSource {
     string path = 4;
     GitLogSourceSelection selection = 5;
     GitLogSourceBranches branches = 6;
+    GitLogSourceFiltered filtered = 7;
   }
 }
 

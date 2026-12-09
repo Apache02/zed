@@ -42,9 +42,9 @@ use git::{
         Branch, BranchesScanResult, CommitData, CommitDetails, CommitFileStatus, CommitOperation,
         CommitOperationOutcome, CommitOptions, CreateWorktreeTarget, DiffStatType, DiffType,
         FetchOptions, FileHistoryChangedFileSets, GitAccess, GitCommitTemplate, GitRepository,
-        InitialGraphCommitData, LogOrder, LogSource, PushOptions, Remote, RemoteCommandOutput,
-        RepoPath, ResetMode, SearchCommitArgs, UpstreamTrackingStatus, Worktree as GitWorktree,
-        delete_branch_flag, is_binary_content,
+        InitialGraphCommitData, LogAuthor, LogFilter, LogOrder, LogSource, PushOptions, Remote,
+        RemoteCommandOutput, RepoPath, ResetMode, SearchCommitArgs, UpstreamTrackingStatus,
+        Worktree as GitWorktree, delete_branch_flag, is_binary_content,
     },
     stash::{GitStash, StashEntry},
     status::{
@@ -824,6 +824,7 @@ pub struct InitialGitGraphData {
 }
 
 const MAX_COMPLETED_SELECTION_GRAPH_DATA: usize = 32;
+const MAX_COMPLETED_FILTERED_GRAPH_DATA: usize = 4;
 
 pub struct GraphDataResponse<'a> {
     pub commits: &'a [Arc<InitialGraphCommitData>],
@@ -6903,7 +6904,7 @@ impl Repository {
             RepositoryEvent::StashEntriesChanged => {
                 if self.scan_id > 2 {
                     self.initial_graph_data
-                        .retain(|(log_source, _), _| *log_source != LogSource::All);
+                        .retain(|(log_source, _), _| *log_source.unfiltered() != LogSource::All);
                 }
             }
             _ => {}
@@ -7700,6 +7701,25 @@ impl Repository {
         .detach();
     }
 
+    /// Lists the authors of `log_source` for a local repository; a remote one has no
+    /// request for it, so it gets none.
+    pub fn log_authors(
+        &self,
+        log_source: LogSource,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<Vec<LogAuthor>>> {
+        let repository_state = self.repository_state.clone();
+        cx.background_spawn(async move {
+            match repository_state.await {
+                Ok(RepositoryState::Local(LocalRepositoryState { backend, .. })) => {
+                    backend.log_authors(log_source).await
+                }
+                Ok(RepositoryState::Remote(_)) => Ok(Vec::new()),
+                Err(error) => Err(anyhow!(error)),
+            }
+        })
+    }
+
     fn prune_completed_selection_graph_data(
         &mut self,
         max_completed: usize,
@@ -7754,6 +7774,26 @@ impl Repository {
             && !self.initial_graph_data.contains_key(&graph_data_key)
         {
             self.prune_completed_selection_graph_data(MAX_COMPLETED_SELECTION_GRAPH_DATA - 1, None);
+        }
+        // Each filter combination holds a copy of the graph; changing filters back and
+        // forth only needs the latest few.
+        if matches!(log_source, LogSource::Filtered { .. })
+            && !self.initial_graph_data.contains_key(&graph_data_key)
+        {
+            let mut completed_filtered_keys = self
+                .initial_graph_data
+                .iter()
+                .filter(|((source, _), data)| {
+                    matches!(source, LogSource::Filtered { .. }) && !data.is_loading
+                })
+                .map(|(key, _)| key.clone())
+                .collect::<Vec<_>>();
+            let remove_count = completed_filtered_keys
+                .len()
+                .saturating_sub(MAX_COMPLETED_FILTERED_GRAPH_DATA - 1);
+            for key in completed_filtered_keys.drain(..remove_count) {
+                self.initial_graph_data.remove(&key);
+            }
         }
         let initial_commit_data = self
             .initial_graph_data
@@ -11806,6 +11846,19 @@ fn log_source_to_proto(log_source: &LogSource) -> proto::GitLogSource {
                 start_line: *start_line,
                 end_line: *end_line,
             }),
+            LogSource::Filtered { source, filter } => {
+                proto::git_log_source::Source::Filtered(Box::new(proto::GitLogSourceFiltered {
+                    source: Some(Box::new(log_source_to_proto(source))),
+                    authors: filter.authors.iter().map(ToString::to_string).collect(),
+                    since: filter.since.as_ref().map(ToString::to_string),
+                    until: filter.until.as_ref().map(ToString::to_string),
+                    paths: filter
+                        .paths
+                        .iter()
+                        .map(|path| path.as_unix_str().to_owned())
+                        .collect(),
+                }))
+            }
         }),
     }
 }
@@ -11835,6 +11888,24 @@ fn log_source_from_proto(log_source: proto::GitLogSource) -> Result<LogSource> {
             start_line: selection.start_line,
             end_line: selection.end_line,
         }),
+        proto::git_log_source::Source::Filtered(filtered) => {
+            let source = log_source_from_proto(
+                *filtered
+                    .source
+                    .context("filtered git log source is missing its source")?,
+            )?;
+            let filter = LogFilter {
+                authors: filtered.authors.into_iter().map(Into::into).collect(),
+                since: filtered.since.map(Into::into),
+                until: filtered.until.map(Into::into),
+                paths: filtered
+                    .paths
+                    .iter()
+                    .map(|path| RepoPath::from_proto(path))
+                    .collect::<Result<_>>()?,
+            };
+            Ok(source.with_filter(filter))
+        }
     }
 }
 

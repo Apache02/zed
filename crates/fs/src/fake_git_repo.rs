@@ -15,9 +15,9 @@ use git::{
         AskPassDelegate, Branch, CommitData, CommitDataReader, CommitDetails, CommitOperation,
         CommitOperationOutcome, CommitOptions, CreateWorktreeTarget, FetchOptions,
         FileHistoryChangedFileSets, GRAPH_CHUNK_SIZE, GitAccess, GitRepository,
-        InitialGraphCommitData, LogOrder, LogSource, PushOptions, RefEdit, Remote, RepoPath,
-        ResetMode, SearchCommitArgs, Worktree, commit_hash_search_query,
-        original_repo_path_from_common_dir,
+        InitialGraphCommitData, LogAuthor, LogOrder, LogSource, PushOptions, RefEdit, Remote,
+        RepoPath, ResetMode, SearchCommitArgs, Worktree, commit_hash_search_query,
+        connect_shown_commits, original_repo_path_from_common_dir,
     },
     stash::GitStash,
     status::{
@@ -55,6 +55,10 @@ pub struct FakeCommitSnapshot {
 pub enum FakeCommitDataEntry {
     Success(CommitData),
     Fail(CommitData),
+}
+
+fn fake_commit_identity(data: &CommitData) -> SharedString {
+    format!("{} <{}>", data.author_name, data.author_email).into()
 }
 
 #[derive(Debug, Clone)]
@@ -1663,23 +1667,50 @@ impl GitRepository for FakeGitRepository {
 
     fn initial_graph_data(
         &self,
-        _log_source: LogSource,
+        log_source: LogSource,
         _log_order: LogOrder,
         request_tx: Sender<Vec<Arc<InitialGraphCommitData>>>,
     ) -> BoxFuture<'_, Result<()>> {
         let fs = self.fs.clone();
         let dot_git_path = self.dot_git_path.clone();
         async move {
-            let (graph_commits, simulated_error) =
+            let (mut graph_commits, simulated_error, commit_authors) =
                 fs.with_git_state(&dot_git_path, false, |state| {
+                    let commit_authors = state
+                        .commit_data
+                        .iter()
+                        .map(|(sha, entry)| {
+                            let (FakeCommitDataEntry::Success(data)
+                            | FakeCommitDataEntry::Fail(data)) = entry;
+                            (*sha, fake_commit_identity(data))
+                        })
+                        .collect::<HashMap<_, _>>();
                     (
                         state.graph_commits.clone(),
                         state.simulated_graph_error.clone(),
+                        commit_authors,
                     )
                 })?;
 
             if let Some(error) = simulated_error {
                 anyhow::bail!("{}", error);
+            }
+
+            // The fake history has authors but no dates or changed paths, so only the
+            // author condition filters it.
+            if let Some(filter) = log_source.filter()
+                && !filter.authors.is_empty()
+            {
+                let shown = graph_commits
+                    .iter()
+                    .map(|commit| commit.sha)
+                    .filter(|sha| {
+                        commit_authors.get(sha).is_some_and(|identity| {
+                            filter.authors.iter().any(|author| author == identity)
+                        })
+                    })
+                    .collect::<HashSet<_>>();
+                graph_commits = connect_shown_commits(&graph_commits, &shown);
             }
 
             for chunk in graph_commits.chunks(GRAPH_CHUNK_SIZE) {
@@ -1739,6 +1770,34 @@ impl GitRepository for FakeGitRepository {
             Ok(())
         }
         .boxed()
+    }
+
+    fn log_authors(&self, _log_source: LogSource) -> BoxFuture<'_, Result<Vec<LogAuthor>>> {
+        let result = self.fs.with_git_state(&self.dot_git_path, false, |state| {
+            let mut commit_counts = HashMap::<SharedString, usize>::default();
+            for commit in &state.graph_commits {
+                if let Some(FakeCommitDataEntry::Success(data) | FakeCommitDataEntry::Fail(data)) =
+                    state.commit_data.get(&commit.sha)
+                {
+                    *commit_counts.entry(fake_commit_identity(data)).or_default() += 1;
+                }
+            }
+            let mut authors = commit_counts
+                .into_iter()
+                .map(|(identity, commit_count)| LogAuthor {
+                    identity,
+                    commit_count,
+                    is_current_user: false,
+                })
+                .collect::<Vec<_>>();
+            authors.sort_by(|a, b| {
+                b.commit_count
+                    .cmp(&a.commit_count)
+                    .then_with(|| a.identity.cmp(&b.identity))
+            });
+            authors
+        });
+        async move { result }.boxed()
     }
 
     fn file_history_changed_files(
