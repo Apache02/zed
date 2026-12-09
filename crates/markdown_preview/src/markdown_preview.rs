@@ -4,6 +4,7 @@ use workspace::Workspace;
 pub mod markdown_file_view;
 pub mod markdown_preview_settings;
 pub mod markdown_preview_view;
+mod smooth_scroll;
 
 pub use zed_actions::preview::markdown::{OpenPreview, OpenPreviewToTheSide};
 

@@ -68,6 +68,7 @@ type LinkStyleCallback = Rc<dyn Fn(&str, &App) -> Option<TextStyleRefinement>>;
 pub type CodeSpanLinkCallback = Arc<dyn Fn(&str, &App) -> Option<SharedString> + 'static>;
 type UrlHoverCallback = Rc<dyn Fn(Option<SharedString>, &mut Window, &mut App)>;
 type WordHoverCallback = Rc<dyn Fn(Option<HoveredWord>, &mut Window, &mut App)>;
+type SmoothScrollCallback = Rc<dyn Fn(Point<Pixels>, &mut Window, &mut App)>;
 
 /// An identifier under the mouse cursor, reported by [`MarkdownElement::on_word_hover`].
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -548,6 +549,12 @@ pub struct Markdown {
     /// Whether the pending autoscroll puts its line at the top of the viewport instead of
     /// just revealing it.
     autoscroll_to_top: bool,
+    /// For a scroll to the top: a later source index and how far towards it (from 0 to 1)
+    /// the top of the viewport goes, so that a viewport between two lines maps smoothly.
+    autoscroll_between: Option<(usize, f32)>,
+    /// Whether the pending autoscroll is handed to [`MarkdownElement::on_smooth_scroll`]
+    /// instead of moving the scroll handle at once.
+    autoscroll_smooth: bool,
     active_root_block: Option<usize>,
     parsed_markdown: Arc<ParsedMarkdown>,
     images_by_source_offset: HashMap<usize, Arc<Image>>,
@@ -770,6 +777,8 @@ impl Markdown {
             pending_heading_scroll: None,
             pending_autoscroll: None,
             autoscroll_to_top: false,
+            autoscroll_between: None,
+            autoscroll_smooth: false,
             active_root_block: None,
             should_reparse: false,
             images_by_source_offset: Default::default(),
@@ -1039,11 +1048,25 @@ impl Markdown {
         if let Some(source_index) = self.parsed_markdown.heading_slugs.get(slug).copied() {
             self.autoscroll_request = Some(source_index);
             self.autoscroll_to_top = false;
+            self.autoscroll_between = None;
+            self.autoscroll_smooth = false;
             cx.notify();
             Some(source_index)
         } else {
             None
         }
+    }
+
+    /// Like [`Self::scroll_to_heading`], but animated when the element has an
+    /// [`MarkdownElement::on_smooth_scroll`] handler.
+    pub fn scroll_to_heading_smoothly(
+        &mut self,
+        slug: &str,
+        cx: &mut Context<Self>,
+    ) -> Option<usize> {
+        let source_index = self.scroll_to_heading(slug, cx)?;
+        self.autoscroll_smooth = true;
+        Some(source_index)
     }
 
     pub fn source(&self) -> &SharedString {
@@ -1106,8 +1129,28 @@ impl Markdown {
         self.request_scroll(source_index, true, cx);
     }
 
+    /// Scrolls so that the point `fraction` (from 0 to 1) of the way from the line at
+    /// `source_index` to the line at `next_source_index` is at the top of the viewport.
+    /// When `smooth` is set and the element has an [`MarkdownElement::on_smooth_scroll`]
+    /// handler, the handler gets the new offset instead. Like
+    /// [`Self::request_scroll_to_source_index_at_top`], this needs a controlled scroll handle.
+    pub fn request_scroll_between_source_indices_at_top(
+        &mut self,
+        source_index: usize,
+        next_source_index: usize,
+        fraction: f32,
+        smooth: bool,
+        cx: &mut Context<Self>,
+    ) {
+        self.request_scroll(source_index, true, cx);
+        self.autoscroll_between = Some((next_source_index, fraction.clamp(0., 1.)));
+        self.autoscroll_smooth = smooth;
+    }
+
     fn request_scroll(&mut self, source_index: usize, to_top: bool, cx: &mut Context<Self>) {
         self.autoscroll_to_top = to_top;
+        self.autoscroll_between = None;
+        self.autoscroll_smooth = false;
         if self.pending_parse.is_some() || self.options.defer_parsing {
             self.pending_autoscroll = Some(source_index);
         } else {
@@ -1517,6 +1560,8 @@ impl Markdown {
                     this.pending_autoscroll = None;
                     this.autoscroll_request = Some(source_index);
                     this.autoscroll_to_top = false;
+                    this.autoscroll_between = None;
+                    this.autoscroll_smooth = false;
                 } else if let Some(source_index) = this.pending_autoscroll.take() {
                     this.autoscroll_request = Some(source_index);
                 }
@@ -1996,6 +2041,7 @@ pub struct MarkdownElement {
     on_url_click: Option<Rc<dyn Fn(SharedString, &mut Window, &mut App)>>,
     on_url_hover: Option<UrlHoverCallback>,
     on_word_hover: Option<WordHoverCallback>,
+    on_smooth_scroll: Option<SmoothScrollCallback>,
     code_span_link: Option<CodeSpanLinkCallback>,
     on_source_click: Option<SourceClickCallback>,
     on_checkbox_toggle: Option<CheckboxToggleCallback>,
@@ -2024,6 +2070,7 @@ impl MarkdownElement {
             on_url_click: None,
             on_url_hover: None,
             on_word_hover: None,
+            on_smooth_scroll: None,
             code_span_link: None,
             on_source_click: None,
             on_checkbox_toggle: None,
@@ -2088,6 +2135,17 @@ impl MarkdownElement {
         handler: impl Fn(Option<SharedString>, &mut Window, &mut App) + 'static,
     ) -> Self {
         self.on_url_hover = Some(Rc::new(handler));
+        self
+    }
+
+    /// Receives the scroll offset of a smooth autoscroll request (such as
+    /// [`Markdown::scroll_to_heading_smoothly`]) instead of the controlled scroll
+    /// handle being moved at once, so the caller can animate towards it.
+    pub fn on_smooth_scroll(
+        mut self,
+        handler: impl Fn(Point<Pixels>, &mut Window, &mut App) + 'static,
+    ) -> Self {
+        self.on_smooth_scroll = Some(Rc::new(handler));
         self
     }
 
@@ -2715,6 +2773,8 @@ impl MarkdownElement {
                     markdown.autoscroll_code_block(source_index, event.position);
                     markdown.autoscroll_request = Some(source_index);
                     markdown.autoscroll_to_top = false;
+                    markdown.autoscroll_between = None;
+                    markdown.autoscroll_smooth = false;
                     cx.notify();
                 } else {
                     let is_hitbox_hovered = hitbox.is_hovered(window);
@@ -2774,6 +2834,9 @@ impl MarkdownElement {
                         {
                             markdown.autoscroll_request = Some(source_index);
                             markdown.autoscroll_to_top = false;
+                            markdown.autoscroll_between = None;
+                            // A footnote is in the same document, like a heading link.
+                            markdown.autoscroll_smooth = true;
                             cx.notify();
                         }
                     } else if let Some(pressed_link) = markdown.pressed_link.take()
@@ -2806,14 +2869,20 @@ impl MarkdownElement {
         window: &mut Window,
         cx: &mut App,
     ) -> Option<()> {
-        let (autoscroll_index, to_top) = self.markdown.update(cx, |markdown, _| {
-            let source_index = markdown.autoscroll_request?;
-            if markdown.has_pending_render() {
-                return None;
-            }
-            markdown.autoscroll_request = None;
-            Some((source_index, mem::take(&mut markdown.autoscroll_to_top)))
-        })?;
+        let (autoscroll_index, to_top, between, smooth) =
+            self.markdown.update(cx, |markdown, _| {
+                let source_index = markdown.autoscroll_request?;
+                if markdown.has_pending_render() {
+                    return None;
+                }
+                markdown.autoscroll_request = None;
+                Some((
+                    source_index,
+                    mem::take(&mut markdown.autoscroll_to_top),
+                    markdown.autoscroll_between.take(),
+                    mem::take(&mut markdown.autoscroll_smooth),
+                ))
+            })?;
         let (position, line_height) = rendered_text.position_for_source_index(autoscroll_index)?;
 
         match &self.autoscroll {
@@ -2824,8 +2893,25 @@ impl MarkdownElement {
                 let bottom_goal = viewport.bottom() - margin;
                 let current_offset = scroll_handle.offset();
 
+                // The start of the document maps to the very top, including any padding
+                // above the first line, so that scrolling back up shows all of it.
+                let start_y = if to_top && autoscroll_index == 0 {
+                    viewport.top() + current_offset.y
+                } else {
+                    position.y
+                };
+                let top_y = match between.and_then(|(next_source_index, fraction)| {
+                    let (next_position, _) =
+                        rendered_text.position_for_source_index(next_source_index)?;
+                    Some((next_position, fraction))
+                }) {
+                    Some((next_position, fraction)) => {
+                        start_y + (next_position.y - start_y) * fraction
+                    }
+                    None => start_y,
+                };
                 let new_offset_y = if to_top {
-                    current_offset.y + (viewport.top() - position.y)
+                    current_offset.y + (viewport.top() - top_y)
                 } else if position.y < top_goal {
                     current_offset.y + (top_goal - position.y)
                 } else if position.y + line_height > bottom_goal {
@@ -2834,10 +2920,14 @@ impl MarkdownElement {
                     current_offset.y
                 };
 
-                scroll_handle.set_offset(point(
+                let new_offset = point(
                     current_offset.x,
                     new_offset_y.clamp(-scroll_handle.max_offset().y, Pixels::ZERO),
-                ));
+                );
+                match self.on_smooth_scroll.as_ref() {
+                    Some(on_smooth_scroll) if smooth => on_smooth_scroll(new_offset, window, cx),
+                    _ => scroll_handle.set_offset(new_offset),
+                }
             }
             AutoscrollBehavior::Propagate => {
                 let text_style = self.style.base_text_style.clone();

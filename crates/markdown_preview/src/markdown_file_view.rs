@@ -101,7 +101,9 @@ mod tests {
     use fs::FakeFs;
     use gpui::{
         App, AppContext as _, BorrowAppContext as _, Context, Entity, EventEmitter, Focusable as _,
-        IntoElement, Render, Styled as _, TestAppContext, Window, WindowHandle, div, point, px,
+        IntoElement, Modifiers, Pixels, Render, ScrollDelta, ScrollEvent, ScrollSource,
+        Styled as _, TestAppContext, TouchPhase, VisualTestContext, Window, WindowHandle, div,
+        point, px,
     };
     use language::Point;
     use project::{Project, ProjectPath};
@@ -116,6 +118,7 @@ mod tests {
     };
 
     use super::MarkdownFileView;
+    use crate::markdown_preview_view::MarkdownPreviewView;
 
     fn document() -> String {
         (0..80)
@@ -390,6 +393,178 @@ mod tests {
             .unwrap();
         cx.run_until_parked();
         assert!(cx.read(|cx| preview.read(cx).scroll_offset().y) < px(0.));
+    }
+
+    fn set_smooth_scroll(enabled: bool, cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            cx.update_global::<SettingsStore, _>(|store, cx| {
+                store.update_user_settings(cx, |settings| {
+                    settings
+                        .markdown_preview
+                        .get_or_insert_default()
+                        .smooth_scroll = Some(enabled);
+                });
+            });
+        });
+    }
+
+    async fn split_view(
+        cx: &mut TestAppContext,
+    ) -> (
+        Entity<MarkdownFileView>,
+        Entity<MarkdownPreviewView>,
+        WindowHandle<MultiWorkspace>,
+    ) {
+        let (project, _workspace, multi_workspace) = markdown_workspace(cx).await;
+        let view = open_view(cx, &project, &multi_workspace, "a.md").await;
+        multi_workspace
+            .update(cx, |_, window, cx| {
+                view.update(cx, |view, cx| view.set_mode(ViewMode::Split, window, cx))
+            })
+            .unwrap();
+        cx.run_until_parked();
+        cx.executor().advance_clock(Duration::from_millis(250));
+        cx.run_until_parked();
+        let preview = cx.read(|cx| view.read(cx).preview().unwrap().clone());
+        (view, preview, multi_workspace)
+    }
+
+    /// Scrolls the editor of `view` to `row` and returns the preview's offset one frame later.
+    fn scroll_editor_to(
+        row: f64,
+        view: &Entity<MarkdownFileView>,
+        preview: &Entity<MarkdownPreviewView>,
+        multi_workspace: &WindowHandle<MultiWorkspace>,
+        cx: &mut TestAppContext,
+    ) -> Pixels {
+        multi_workspace
+            .update(cx, |_, window, cx| {
+                let editor = view.read(cx).editor().clone();
+                editor.update(cx, |editor, cx| {
+                    editor.set_scroll_position(point(0., row), window, cx);
+                });
+            })
+            .unwrap();
+        cx.run_until_parked();
+        next_frame(preview, multi_workspace, cx)
+    }
+
+    fn next_frame(
+        preview: &Entity<MarkdownPreviewView>,
+        multi_workspace: &WindowHandle<MultiWorkspace>,
+        cx: &mut TestAppContext,
+    ) -> Pixels {
+        multi_workspace
+            .update(cx, |_, window, _| window.refresh())
+            .unwrap();
+        cx.run_until_parked();
+        cx.read(|cx| preview.read(cx).scroll_offset().y)
+    }
+
+    #[gpui::test]
+    async fn test_split_follows_fractional_editor_rows(cx: &mut TestAppContext) {
+        let (view, preview, multi_workspace) = split_view(cx).await;
+        set_smooth_scroll(false, cx);
+
+        let at_row_10 = scroll_editor_to(10., &view, &preview, &multi_workspace, cx);
+        let at_row_11 = scroll_editor_to(11., &view, &preview, &multi_workspace, cx);
+        let between = scroll_editor_to(10.5, &view, &preview, &multi_workspace, cx);
+        assert!(at_row_11 < at_row_10);
+        assert!(
+            at_row_11 < between && between < at_row_10,
+            "{at_row_11:?} < {between:?} < {at_row_10:?}"
+        );
+    }
+
+    #[gpui::test]
+    async fn test_split_eases_preview_towards_editor(cx: &mut TestAppContext) {
+        let (view, preview, multi_workspace) = split_view(cx).await;
+        set_smooth_scroll(false, cx);
+        let jump = scroll_editor_to(80., &view, &preview, &multi_workspace, cx);
+        assert!(jump < px(0.));
+        assert_eq!(
+            scroll_editor_to(0., &view, &preview, &multi_workspace, cx),
+            px(0.)
+        );
+
+        set_smooth_scroll(true, cx);
+        // The first frame computes the target; the animation moves from the next one.
+        scroll_editor_to(80., &view, &preview, &multi_workspace, cx);
+        cx.executor().advance_clock(Duration::from_millis(16));
+        let first_step = next_frame(&preview, &multi_workspace, cx);
+        assert!(
+            jump < first_step && first_step < px(0.),
+            "{jump:?} < {first_step:?} < 0"
+        );
+
+        let mut offset = first_step;
+        for _ in 0..100 {
+            cx.executor().advance_clock(Duration::from_millis(16));
+            offset = next_frame(&preview, &multi_workspace, cx);
+        }
+        assert_eq!(offset, jump);
+    }
+
+    fn scroll_preview(
+        delta: ScrollDelta,
+        preview: &Entity<MarkdownPreviewView>,
+        multi_workspace: &WindowHandle<MultiWorkspace>,
+        cx: &mut TestAppContext,
+    ) {
+        let position = cx.read(|cx| preview.read(cx).scroll_bounds().center());
+        let mut visual_cx = VisualTestContext::from_window((*multi_workspace).into(), cx);
+        visual_cx.simulate_mouse_move(position, None, Modifiers::default());
+        visual_cx.simulate_event(ScrollEvent {
+            position,
+            delta,
+            modifiers: Modifiers::default(),
+            touch_phase: TouchPhase::Moved,
+            source: ScrollSource::Pointer,
+        });
+        cx.run_until_parked();
+    }
+
+    fn settle(
+        preview: &Entity<MarkdownPreviewView>,
+        multi_workspace: &WindowHandle<MultiWorkspace>,
+        cx: &mut TestAppContext,
+    ) -> Pixels {
+        let mut offset = px(0.);
+        for _ in 0..100 {
+            cx.executor().advance_clock(Duration::from_millis(16));
+            offset = next_frame(preview, multi_workspace, cx);
+        }
+        offset
+    }
+
+    #[gpui::test]
+    async fn test_wheel_eases_and_trackpad_scrolls_at_once(cx: &mut TestAppContext) {
+        let (_view, preview, multi_workspace) = split_view(cx).await;
+
+        let one_line = ScrollDelta::Lines(point(0., -1.));
+        scroll_preview(one_line, &preview, &multi_workspace, cx);
+        let first_step = cx.read(|cx| preview.read(cx).scroll_offset().y);
+        let line = settle(&preview, &multi_workspace, cx);
+        assert!(
+            line < first_step && first_step < px(0.),
+            "{line:?} < {first_step:?} < 0"
+        );
+
+        // Notches in quick succession add up instead of restarting.
+        scroll_preview(one_line, &preview, &multi_workspace, cx);
+        scroll_preview(one_line, &preview, &multi_workspace, cx);
+        assert_eq!(settle(&preview, &multi_workspace, cx), line * 3.);
+
+        scroll_preview(
+            ScrollDelta::Pixels(point(px(0.), px(-50.))),
+            &preview,
+            &multi_workspace,
+            cx,
+        );
+        assert_eq!(
+            cx.read(|cx| preview.read(cx).scroll_offset().y),
+            line * 3. - px(50.)
+        );
     }
 
     /// A toolbar row as tall as the ones the pane shows above an item in the app.

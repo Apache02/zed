@@ -9,6 +9,8 @@ pub struct MarkdownPreviewSettings {
     /// The maximum width of the rendered markdown content, or `None` to render
     /// content edge to edge.
     pub max_width: Option<Pixels>,
+    /// Whether wheel scrolling, Split-mode syncing and in-document heading jumps animate.
+    pub smooth_scroll: bool,
 }
 
 impl Settings for MarkdownPreviewSettings {
@@ -22,6 +24,7 @@ impl Settings for MarkdownPreviewSettings {
         Self {
             open_markdown_files_in_preview: content.open_markdown_files_in_preview.unwrap_or(false),
             max_width,
+            smooth_scroll: content.smooth_scroll.unwrap_or(true),
         }
     }
 }
