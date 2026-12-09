@@ -89,6 +89,5 @@ update this file in the same branch. The exact commits are in `git log upstream-
 - Removed from `AGENTS.md` the rule that made agents add a notice to `README.md`.
 - Nightly Linux build published as the `latest` and `prev` releases
   (`.github/workflows/build_personal.yml`), installed with `script/install-fork`.
-- Removed the upstream workflows that run on pull requests (`danger`, `guild_new_pr_notify`,
-  `maintainer_edits_nudge`, `pr_issue_labeler`): disabling them did not last, because
-  they became enabled again when a pull request was opened.
+- Removed all upstream GitHub Actions workflows; `build_personal.yml` is the only one.
+  Disabling them did not last: some became enabled again when a pull request was opened.
