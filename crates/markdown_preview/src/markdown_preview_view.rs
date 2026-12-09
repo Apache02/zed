@@ -9,19 +9,19 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context as _, Result};
-use editor::display_map::DisplaySnapshot;
+use editor::display_map::{DisplayRow, DisplaySnapshot};
 use editor::items::open_resolved_target;
 use editor::scroll::Autoscroll;
 use editor::{
-    Editor, EditorEvent, EditorSettingsScrollbarProxy, MAX_TAB_TITLE_LEN, MultiBufferOffset,
-    SelectionEffects,
+    DisplayPoint, Editor, EditorEvent, EditorSettingsScrollbarProxy, MAX_TAB_TITLE_LEN,
+    MultiBufferOffset, SelectionEffects,
 };
 use file_preview::PreviewRequest;
 use gpui::{
     Action, AnyElement, App, ClipboardItem, Context, Entity, EntityId, EventEmitter, FocusHandle,
     Focusable, Global, ImageSource, InteractiveElement, IntoElement, IsZero, Pixels, Render,
-    Resource, RetainAllImageCache, ScrollHandle, SharedString, SharedUri, Subscription, Task,
-    WeakEntity, Window, point, px,
+    Resource, RetainAllImageCache, ScrollEvent, ScrollHandle, ScrollSource, SharedString,
+    SharedUri, Subscription, Task, WeakEntity, Window, point, px,
 };
 use language::{Bias, Buffer, LanguageRegistry};
 use markdown::{
@@ -57,6 +57,7 @@ use workspace::{
 use zed_actions::{DecreaseBufferFontSize, IncreaseBufferFontSize, ResetBufferFontSize};
 
 use crate::markdown_preview_settings::MarkdownPreviewSettings;
+use crate::smooth_scroll::SmoothScroll;
 use crate::{
     CloseAndReturnToEditor, OpenFollowingPreview, OpenPreview, OpenPreviewToTheSide, ScrollDown,
     ScrollDownByItem,
@@ -80,6 +81,7 @@ pub struct MarkdownPreviewView {
     _markdown_subscription: Subscription,
     active_source_index: Option<usize>,
     scroll_handle: ScrollHandle,
+    smooth_scroll: SmoothScroll,
     image_cache: Entity<RetainAllImageCache>,
     base_directory: Option<PathBuf>,
     pending_update_task: Option<Task<Result<()>>>,
@@ -433,6 +435,7 @@ impl MarkdownPreviewView {
                 markdown,
                 active_source_index: None,
                 scroll_handle: ScrollHandle::new(),
+                smooth_scroll: SmoothScroll::default(),
                 image_cache: RetainAllImageCache::new(cx),
                 base_directory: None,
                 pending_update_task: None,
@@ -761,12 +764,25 @@ impl MarkdownPreviewView {
         Self::source_index_for_offset(editor, &display_snapshot, source_offset, cx)
     }
 
-    fn top_visible_source_index(editor: &Editor, cx: &mut App) -> Option<usize> {
+    /// The source index of the editor's top display row, the one of the row below it, and
+    /// how far (from 0 to 1) the editor is scrolled past the top row's start.
+    fn top_visible_source_position(
+        editor: &mut Editor,
+        cx: &mut Context<Editor>,
+    ) -> Option<(usize, usize, f32)> {
         let display_snapshot = editor.display_snapshot(cx);
-        let source_offset = editor
-            .scroll_top_display_point(&display_snapshot, cx)
-            .to_offset(&display_snapshot, Bias::Left);
-        Self::source_index_for_offset(editor, &display_snapshot, source_offset, cx)
+        let scroll_top = editor.scroll_position(cx).y;
+        let max_row = display_snapshot.max_point().row();
+        let top_row = DisplayRow((scroll_top.floor() as u32).min(max_row.0));
+        let next_row = DisplayRow((top_row.0 + 1).min(max_row.0));
+        let fraction = (scroll_top - scroll_top.floor()) as f32;
+        let source_index_for_row = |row: DisplayRow| {
+            let offset = DisplayPoint::new(row, 0).to_offset(&display_snapshot, Bias::Left);
+            Self::source_index_for_offset(editor, &display_snapshot, offset, cx)
+        };
+        let source_index = source_index_for_row(top_row)?;
+        let next_source_index = source_index_for_row(next_row).unwrap_or(source_index);
+        Some((source_index, next_source_index, fraction))
     }
 
     fn source_index_for_offset(
@@ -819,14 +835,38 @@ impl MarkdownPreviewView {
         editor: &Entity<Editor>,
         cx: &mut Context<Self>,
     ) {
-        let Some(source_index) =
-            editor.update(cx, |editor, cx| Self::top_visible_source_index(editor, cx))
-        else {
+        let Some((source_index, next_source_index, fraction)) = editor.update(cx, |editor, cx| {
+            Self::top_visible_source_position(editor, cx)
+        }) else {
             return;
         };
+        let smooth = smooth_scroll_enabled(cx);
         self.markdown.update(cx, |markdown, cx| {
-            markdown.request_scroll_to_source_index_at_top(source_index, cx);
+            markdown.request_scroll_between_source_indices_at_top(
+                source_index,
+                next_source_index,
+                fraction,
+                smooth,
+                cx,
+            );
         });
+    }
+
+    fn handle_scroll(&mut self, event: &ScrollEvent, line_height: Pixels, cx: &mut Context<Self>) {
+        // Trackpads already scroll smoothly; easing them would lag behind the fingers.
+        let is_wheel = !event.delta.precise() && event.source == ScrollSource::Pointer;
+        if !is_wheel || event.modifiers.modified() || !smooth_scroll_enabled(cx) {
+            self.smooth_scroll.stop();
+            return;
+        }
+        let delta = event.delta.pixel_delta(line_height);
+        if delta.y.is_zero() {
+            return;
+        }
+        self.smooth_scroll.scroll_by(delta.y, &self.scroll_handle);
+        // Keeps the scroll container from also scrolling by the same delta at once.
+        cx.stop_propagation();
+        cx.notify();
     }
 
     fn sync_active_root_block(&mut self, cx: &mut Context<Self>) {
@@ -1198,6 +1238,20 @@ impl MarkdownPreviewView {
                 border: false,
             })
             .scroll_handle(self.scroll_handle.clone())
+            .on_smooth_scroll({
+                let view = cx.weak_entity();
+                move |offset, window, cx| {
+                    let Some(view) = view.upgrade() else {
+                        return;
+                    };
+                    // Called while the frame is being drawn: animate from the next one.
+                    view.update(cx, |this, _| {
+                        this.smooth_scroll.scroll_to(offset.y, &this.scroll_handle)
+                    });
+                    let view_id = view.entity_id();
+                    window.on_next_frame(move |_, cx| cx.notify(view_id));
+                }
+            })
             .show_root_block_markers()
             .image_resolver({
                 let base_directory = self.base_directory.clone();
@@ -1317,6 +1371,10 @@ impl MarkdownPreviewView {
     }
 }
 
+fn smooth_scroll_enabled(cx: &App) -> bool {
+    MarkdownPreviewSettings::get_global(cx).smooth_scroll && !cx.reduce_motion()
+}
+
 fn handle_url_click(
     url: SharedString,
     view: &WeakEntity<MarkdownPreviewView>,
@@ -1340,8 +1398,14 @@ fn handle_url_click(
                         .as_ref()
                         .map(|state| state.editor.clone());
 
-                    let source_index =
-                        markdown.update(cx, |markdown, cx| markdown.scroll_to_heading(&slug, cx));
+                    let smooth = smooth_scroll_enabled(cx);
+                    let source_index = markdown.update(cx, |markdown, cx| {
+                        if smooth {
+                            markdown.scroll_to_heading_smoothly(&slug, cx)
+                        } else {
+                            markdown.scroll_to_heading(&slug, cx)
+                        }
+                    });
 
                     if let Some(source_index) = source_index {
                         if let Some(editor) = active_editor {
@@ -1995,9 +2059,19 @@ impl Item for MarkdownPreviewView {
 
 impl Render for MarkdownPreviewView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self
+            .smooth_scroll
+            .advance(cx.background_executor().now(), &self.scroll_handle)
+        {
+            window.request_animation_frame();
+        }
         let theme = self.resolve_preview_theme(cx);
         let bg_color = theme.colors().editor_background;
         let preview_font_size = ThemeSettings::get_global(cx).markdown_preview_font_size(cx);
+        // The wheel scrolls by lines of the preview's own font size, as the scroll
+        // container itself would.
+        let wheel_line_height =
+            window.with_rem_size(Some(preview_font_size), |window| window.line_height());
         let hovered_url = self.hovered_url.clone();
         div()
             .image_cache(self.image_cache.clone())
@@ -2034,71 +2108,100 @@ impl Render for MarkdownPreviewView {
                         .overflow_y_scroll()
                         .track_scroll(&self.scroll_handle)
                         .restrict_scroll_to_axis()
-                        .p_4()
-                        .child({
-                            let markdown_element = self.render_markdown_element(&theme, window, cx);
-                            let markdown = self.markdown.clone();
-                            let max_width = MarkdownPreviewSettings::get_global(cx).max_width;
-                            let content = right_click_menu("markdown-preview-context-menu")
-                                .trigger(move |_, _, _| markdown_element)
-                                .maybe_menu(move |window, cx| {
-                                    let focus = window.focused(cx);
-                                    let markdown = markdown.read(cx);
-                                    let context_menu_link = markdown.context_menu_link().cloned();
-                                    let selected_text =
-                                        markdown.context_menu_selected_text().cloned();
-                                    let selected_markdown =
-                                        markdown.context_menu_selected_markdown().cloned();
-                                    if context_menu_link.is_none()
-                                        && selected_text.is_none()
-                                        && selected_markdown.is_none()
-                                    {
-                                        return None;
-                                    }
-                                    Some(ContextMenu::build(window, cx, move |menu, _, _cx| {
-                                        menu.when_some(focus, |menu, focus| menu.context(focus))
-                                            .when_some(selected_text, |menu, text| {
-                                                menu.entry(
-                                                    "Copy",
-                                                    Some(Box::new(markdown::Copy)),
-                                                    move |_, cx| {
-                                                        cx.write_to_clipboard(
-                                                            ClipboardItem::new_string(
-                                                                text.to_string(),
-                                                            ),
-                                                        );
-                                                    },
-                                                )
-                                            })
-                                            .when_some(selected_markdown, |menu, text| {
-                                                menu.entry(
-                                                    "Copy as Markdown",
-                                                    Some(Box::new(markdown::CopyAsMarkdown)),
-                                                    move |_, cx| {
-                                                        cx.write_to_clipboard(
-                                                            ClipboardItem::new_string(
-                                                                text.to_string(),
-                                                            ),
-                                                        );
-                                                    },
-                                                )
-                                            })
-                                            .when_some(context_menu_link, |menu, url| {
-                                                menu.entry("Copy Link", None, move |_, cx| {
-                                                    cx.write_to_clipboard(
-                                                        ClipboardItem::new_string(url.to_string()),
-                                                    );
-                                                })
-                                            })
-                                    }))
-                                });
+                        .child(
+                            // A child's scroll listener runs before the container's own, so
+                            // it can take over wheel scrolling. Filling the viewport, it also
+                            // gets the wheel over the padding and beside narrow content.
                             div()
+                                .id("markdown-preview-smooth-scroll")
                                 .w_full()
-                                .when_some(max_width, |this, max_width| {
-                                    this.max_w(max_width).mx_auto()
-                                })
-                                .child(content)
-                        }),
+                                .min_h_full()
+                                .p_4()
+                                .on_scroll(cx.listener(move |this, event: &ScrollEvent, _, cx| {
+                                    this.handle_scroll(event, wheel_line_height, cx)
+                                }))
+                                .child({
+                                    let markdown_element =
+                                        self.render_markdown_element(&theme, window, cx);
+                                    let markdown = self.markdown.clone();
+                                    let max_width =
+                                        MarkdownPreviewSettings::get_global(cx).max_width;
+                                    let content = right_click_menu("markdown-preview-context-menu")
+                                        .trigger(move |_, _, _| markdown_element)
+                                        .maybe_menu(move |window, cx| {
+                                            let focus = window.focused(cx);
+                                            let markdown = markdown.read(cx);
+                                            let context_menu_link =
+                                                markdown.context_menu_link().cloned();
+                                            let selected_text =
+                                                markdown.context_menu_selected_text().cloned();
+                                            let selected_markdown =
+                                                markdown.context_menu_selected_markdown().cloned();
+                                            if context_menu_link.is_none()
+                                                && selected_text.is_none()
+                                                && selected_markdown.is_none()
+                                            {
+                                                return None;
+                                            }
+                                            Some(ContextMenu::build(
+                                                window,
+                                                cx,
+                                                move |menu, _, _cx| {
+                                                    menu.when_some(focus, |menu, focus| {
+                                                        menu.context(focus)
+                                                    })
+                                                    .when_some(selected_text, |menu, text| {
+                                                        menu.entry(
+                                                            "Copy",
+                                                            Some(Box::new(markdown::Copy)),
+                                                            move |_, cx| {
+                                                                cx.write_to_clipboard(
+                                                                    ClipboardItem::new_string(
+                                                                        text.to_string(),
+                                                                    ),
+                                                                );
+                                                            },
+                                                        )
+                                                    })
+                                                    .when_some(selected_markdown, |menu, text| {
+                                                        menu.entry(
+                                                            "Copy as Markdown",
+                                                            Some(Box::new(
+                                                                markdown::CopyAsMarkdown,
+                                                            )),
+                                                            move |_, cx| {
+                                                                cx.write_to_clipboard(
+                                                                    ClipboardItem::new_string(
+                                                                        text.to_string(),
+                                                                    ),
+                                                                );
+                                                            },
+                                                        )
+                                                    })
+                                                    .when_some(context_menu_link, |menu, url| {
+                                                        menu.entry(
+                                                            "Copy Link",
+                                                            None,
+                                                            move |_, cx| {
+                                                                cx.write_to_clipboard(
+                                                                    ClipboardItem::new_string(
+                                                                        url.to_string(),
+                                                                    ),
+                                                                );
+                                                            },
+                                                        )
+                                                    })
+                                                },
+                                            ))
+                                        });
+                                    div()
+                                        .w_full()
+                                        .when_some(max_width, |this, max_width| {
+                                            this.max_w(max_width).mx_auto()
+                                        })
+                                        .child(content)
+                                }),
+                        ),
                 ),
             )
             .custom_scrollbars(

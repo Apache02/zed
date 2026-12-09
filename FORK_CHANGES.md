@@ -68,7 +68,13 @@ update this file in the same branch. The exact commits are in `git log upstream-
   `show rendered` actions.
 - SVG files start in Split mode. Markdown files start in Text mode, or in Rendered
   mode when `open_markdown_files_in_preview` is on. New tabs then use the mode chosen last.
-- In Split mode the rendered Markdown follows the editor's scroll position.
+- In Split mode the rendered Markdown follows the editor's scroll position, continuously
+  rather than a whole line at a time.
+- The Markdown preview scrolls smoothly, like Lenis with `lerp: 0.12`: mouse wheel notches,
+  following the editor in Split mode, and jumps to a heading or footnote in the same document
+  ease towards their target. Trackpad, keyboard and scrollbar scrolling stay immediate, and so
+  does opening another document at a heading. `markdown_preview.smooth_scroll` (default `true`)
+  turns it off; the system's reduce-motion setting does too.
 - The shared tab lives in the `file_preview` crate; `editor` and `workspace` have
   small changes so that these tabs are restored after a restart.
 

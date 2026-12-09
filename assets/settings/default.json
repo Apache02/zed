@@ -139,6 +139,9 @@
     // The maximum width, in pixels, of the rendered markdown content when
     // limit_content_width is enabled.
     "max_width": 800,
+    // Whether mouse wheel scrolling, following the editor in Split mode and
+    // jumping to a heading in the same document animate smoothly.
+    "smooth_scroll": true,
   },
   // Determines the modifier to be used to add multiple cursors with the mouse. The open hover link mouse gestures will adapt such that it do not conflict with the multicursor modifier.
   //

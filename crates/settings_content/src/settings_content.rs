@@ -1550,6 +1550,11 @@ pub struct MarkdownPreviewSettingsContent {
     ///
     /// Default: 800
     pub max_width: Option<PixelSetting>,
+    /// Whether mouse wheel scrolling, following the editor in Split mode and
+    /// jumping to a heading in the same document animate smoothly.
+    ///
+    /// Default: true
+    pub smooth_scroll: Option<bool>,
 }
 
 /// The settings for the image viewer.
