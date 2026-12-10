@@ -110,5 +110,8 @@ update this file in the same branch. The exact commits are in `git log upstream-
 - Removed from `AGENTS.md` the rule that made agents add a notice to `README.md`.
 - Nightly Linux build published as the `latest` and `prev` releases
   (`.github/workflows/build_personal.yml`), installed with `script/install-fork`.
+- `script/install-fork` makes the desktop entry use the `zed` icon of the system icon theme.
+  The bundled image is copied to `~/.local/share/icons/hicolor` for themes without one.
+  The window icon the app sets itself and the About window always use the bundled one.
 - Removed all upstream GitHub Actions workflows; `build_personal.yml` is the only one.
   Disabling them did not last: some became enabled again when a pull request was opened.

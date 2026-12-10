@@ -18,3 +18,12 @@ curl -fL -o "$archive" "https://github.com/Apache02/zed/releases/download/$relea
 
 # The channel must match crates/zed/RELEASE_CHANNEL, which the nightly build leaves unchanged.
 ZED_CHANNEL=dev ZED_BUNDLE_PATH="$archive" sh "$(dirname "$0")/install.sh"
+
+# install.sh points the desktop entry at the bundled image, which hides the one from the icon theme.
+# hicolor is searched after the current theme, so the copy there is only a fallback.
+hicolor="$HOME/.local/share/icons/hicolor"
+mkdir -p "$hicolor/512x512/apps"
+cp "$HOME/.local/zed-dev.app/share/icons/hicolor/512x512/apps/zed.png" "$hicolor/512x512/apps/zed.png"
+# An icon cache older than its theme directory is ignored, so the new file is found.
+touch "$hicolor"
+sed -i "s|^Icon=.*|Icon=zed|" "$HOME/.local/share/applications/dev.zed.Zed-Dev.desktop"
