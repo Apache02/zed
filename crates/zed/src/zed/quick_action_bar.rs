@@ -141,13 +141,22 @@ impl Render for QuickActionBar {
         let code_action_enabled = editor_value.code_actions_enabled_for_toolbar(cx);
         let focus_handle = editor_value.focus_handle(cx);
 
+        // Unlike the editor actions, search applies to a rendering that is searchable. The
+        // tooltip's keybinding then comes from the rendering, as the editor isn't on screen.
+        let (search_focus_handle, search_disabled) = match &self.active_item {
+            Some(item) if editor_hidden => (
+                item.item_focus_handle(cx),
+                item.to_searchable_item_handle(cx).is_none(),
+            ),
+            _ => (focus_handle, false),
+        };
         let search_button = (editor.buffer_kind(cx) == ItemBufferKind::Singleton).then(|| {
             QuickActionBarButton::new(
                 "toggle buffer search",
                 search::SEARCH_ICON,
                 !self.buffer_search_bar.read(cx).is_dismissed(),
                 Box::new(buffer_search::Deploy::find()),
-                focus_handle,
+                search_focus_handle,
                 "Buffer Search",
                 {
                     let buffer_search_bar = self.buffer_search_bar.clone();
@@ -158,7 +167,7 @@ impl Render for QuickActionBar {
                     }
                 },
             )
-            .disabled(editor_hidden)
+            .disabled(search_disabled)
         });
 
         let code_actions_dropdown = code_action_enabled.then(|| {

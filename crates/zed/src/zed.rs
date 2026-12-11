@@ -10744,6 +10744,104 @@ mod tests {
         }
     }
 
+    #[gpui::test]
+    async fn test_search_button_in_rendered_file_preview(cx: &mut TestAppContext) {
+        let app_state = init_test(cx);
+        cx.update(|cx| {
+            markdown_preview::init(cx);
+            svg_preview::init(cx);
+            load_default_keymap(cx);
+            // The status bar's project search button has the same icon as the one under test.
+            SettingsStore::update_global(cx, |settings_store, cx| {
+                settings_store.update_user_settings(cx, |settings| {
+                    settings.editor.search.get_or_insert_default().button = Some(false);
+                });
+            });
+        });
+        app_state
+            .fs
+            .as_fake()
+            .insert_tree(
+                path!("/project"),
+                json!({
+                    "a.md": "# Title\n",
+                    "b.svg": r#"<svg xmlns="http://www.w3.org/2000/svg" width="1" height="1"/>"#,
+                }),
+            )
+            .await;
+        let project = Project::test(app_state.fs.clone(), [path!("/project").as_ref()], cx).await;
+        project.read_with(cx, |project, _| project.languages().add(markdown_lang()));
+        let window = cx.add_window(|window, cx| MultiWorkspace::test_new(project, window, cx));
+        let workspace = window
+            .read_with(cx, |multi_workspace, _| multi_workspace.workspace().clone())
+            .unwrap();
+        let cx = &mut VisualTestContext::from_window(window.into(), cx);
+
+        let open_rendered = async |path: &str, cx: &mut VisualTestContext| {
+            workspace
+                .update_in(cx, |workspace, window, cx| {
+                    workspace.open_abs_path(PathBuf::from(path), OpenOptions::default(), window, cx)
+                })
+                .await
+                .unwrap();
+            cx.run_until_parked();
+            cx.dispatch_action(file_preview::ShowRendered);
+            cx.run_until_parked();
+            let mode = workspace.read_with(cx, |workspace, cx| {
+                let item = workspace.active_item(cx)?;
+                Some(file_preview::file_preview_for_item(item.as_ref(), cx)?.mode(cx))
+            });
+            assert_eq!(mode, Some(file_preview::ViewMode::Rendered), "{path}");
+        };
+        let search_dismissed = |cx: &mut VisualTestContext| {
+            workspace.read_with(cx, |workspace, cx| {
+                workspace
+                    .active_pane()
+                    .read(cx)
+                    .toolbar()
+                    .read(cx)
+                    .item_of_type::<search::BufferSearchBar>()
+                    .unwrap()
+                    .read(cx)
+                    .is_dismissed()
+            })
+        };
+        let search_button =
+            |cx: &mut VisualTestContext| cx.debug_bounds("ICON-MagnifyingGlass").unwrap().center();
+
+        open_rendered(path!("/project/a.md"), cx).await;
+        // With the preview focused, the tooltip would find the keybinding through the focus.
+        cx.update(|window, cx| window.blur(cx));
+        cx.run_until_parked();
+
+        let position = search_button(cx);
+        cx.simulate_mouse_move(position, None, Modifiers::default());
+        cx.executor().advance_clock(Duration::from_secs(1));
+        cx.run_until_parked();
+        assert!(
+            cx.debug_bounds("KEY_BINDING-f").is_some(),
+            "the tooltip should show the preview's keybinding"
+        );
+
+        cx.simulate_click(position, Modifiers::default());
+        cx.run_until_parked();
+        assert!(!search_dismissed(cx), "the button should open the search");
+
+        let position = search_button(cx);
+        cx.simulate_click(position, Modifiers::default());
+        cx.run_until_parked();
+        assert!(search_dismissed(cx), "the button should close the search");
+
+        open_rendered(path!("/project/b.svg"), cx).await;
+        let position = search_button(cx);
+        cx.simulate_click(position, Modifiers::default());
+        cx.run_until_parked();
+        assert!(
+            search_dismissed(cx),
+            "an SVG rendering has nothing to search"
+        );
+    }
+
     fn has_view_item(cx: &mut App, item_name: &str) -> bool {
         cx.get_menus()
             .expect("reload_keymaps should populate the menu bar")

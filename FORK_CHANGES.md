@@ -90,6 +90,8 @@ update this file in the same branch. The exact commits are in `git log upstream-
 - SVG files start in Split mode. Markdown files start in Text mode, or in Rendered
   mode when `open_markdown_files_in_preview` is on. New tabs then use the mode chosen last.
 - In Split mode the rendered Markdown follows the editor's scroll position.
+- In Rendered mode the editor buttons of the quick action bar are disabled, except the
+  search button for Markdown, which searches the rendered text.
 - The shared tab lives in the `file_preview` crate; `editor` and `workspace` have
   small changes so that these tabs are restored after a restart.
 
