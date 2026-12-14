@@ -81,6 +81,12 @@ update this file in the same branch. The exact commits are in `git log upstream-
   The JetBrains keymap binds double Shift to it instead of the command palette.
   - Taken from [zed-industries/zed#66592](https://github.com/zed-industries/zed/pull/66592)
     by makivlach, open upstream.
+- A single-line selection in the focused editor or terminal becomes the query when it
+  opens. Multi-line selections are ignored, and the word under the cursor is not used.
+- A toggle in the query field (`search::ToggleIncludeIgnored`, `ctrl-shift-i`) also searches
+  gitignored files in the Files and Text tabs. The toggle is remembered until Zed restarts.
+- The query field has a border, like the project search query field.
+- The result list shows a scrollbar.
 
 ## SVG and Markdown files
 

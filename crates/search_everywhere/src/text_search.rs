@@ -25,6 +25,7 @@ pub struct TextMatch {
 pub async fn search(
     project: Entity<Project>,
     query: String,
+    include_ignored: bool,
     limit: usize,
     cancel_flag: &AtomicBool,
     cx: &mut AsyncApp,
@@ -33,7 +34,7 @@ pub async fn search(
         query,
         false,
         false,
-        false,
+        include_ignored,
         PathMatcher::default(),
         PathMatcher::default(),
         false,

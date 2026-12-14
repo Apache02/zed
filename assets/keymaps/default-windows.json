@@ -1315,6 +1315,7 @@
     "bindings": {
       "tab": "search_everywhere::NextTab",
       "shift-tab": "search_everywhere::PreviousTab",
+      "ctrl-shift-i": "search::ToggleIncludeIgnored",
     },
   },
   {
