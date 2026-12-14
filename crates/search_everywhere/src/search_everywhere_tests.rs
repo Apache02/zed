@@ -22,7 +22,9 @@ async fn setup(cx: &mut TestAppContext) -> (Entity<Workspace>, &mut VisualTestCo
         .insert_tree(
             path!("/root"),
             json!({
-                "first.txt": "alpha needle\n",
+                ".gitignore": "*.log",
+                "debug.log": "ignored needle\n",
+                "first.txt": "alpha needle\ngamma\n",
                 "second.txt": "    beta\n",
                 "src": { "main.rs": "fn main() {}\n" },
             }),
@@ -237,4 +239,98 @@ async fn test_line_suffix_opens_file_at_line(cx: &mut TestAppContext) {
             .head()
     });
     assert_eq!(cursor, Point::new(0, 3));
+}
+
+fn select_in_active_editor(
+    workspace: &Entity<Workspace>,
+    range: Range<Point>,
+    cx: &mut VisualTestContext,
+) {
+    let editor = workspace
+        .update(cx, |workspace, cx| workspace.active_item_as::<Editor>(cx))
+        .expect("an editor is open");
+    editor.update_in(cx, |editor, window, cx| {
+        editor.change_selections(Default::default(), window, cx, |selections| {
+            selections.select_ranges([range]);
+        });
+    });
+}
+
+fn query(picker: &Entity<Picker<SearchEverywhereDelegate>>, cx: &mut VisualTestContext) -> String {
+    picker.read_with(cx, |picker, cx| picker.query(cx))
+}
+
+#[gpui::test]
+async fn test_seed_query_from_selection(cx: &mut TestAppContext) {
+    let (workspace, cx) = setup(cx).await;
+    let picker = open(&workspace, cx);
+    type_query(&picker, "second", cx);
+    cx.dispatch_action(Toggle);
+    cx.run_until_parked();
+
+    open_file("first.txt", &workspace, cx).await;
+    select_in_active_editor(&workspace, Point::new(0, 0)..Point::new(0, 5), cx);
+    let picker = open(&workspace, cx);
+    assert_eq!(query(&picker, cx), "alpha");
+    // The seeded query is selected, so typing replaces it.
+    cx.simulate_input("x");
+    assert_eq!(query(&picker, cx), "x");
+    cx.dispatch_action(Toggle);
+    cx.run_until_parked();
+
+    // A whole line selected together with its line break counts as one line.
+    select_in_active_editor(&workspace, Point::new(0, 0)..Point::new(1, 0), cx);
+    let picker = open(&workspace, cx);
+    assert_eq!(query(&picker, cx), "alpha needle");
+    cx.simulate_input("x");
+    cx.dispatch_action(Toggle);
+    cx.run_until_parked();
+
+    // A multi-line selection keeps the last query.
+    select_in_active_editor(&workspace, Point::new(0, 0)..Point::new(1, 2), cx);
+    let picker = open(&workspace, cx);
+    assert_eq!(query(&picker, cx), "x");
+    cx.dispatch_action(Toggle);
+    cx.run_until_parked();
+
+    // So does an empty selection: the word under the cursor is not used.
+    select_in_active_editor(&workspace, Point::new(0, 2)..Point::new(0, 2), cx);
+    let picker = open(&workspace, cx);
+    assert_eq!(query(&picker, cx), "x");
+}
+
+#[gpui::test]
+async fn test_include_ignored(cx: &mut TestAppContext) {
+    let (workspace, cx) = setup(cx).await;
+    let picker = open(&workspace, cx);
+
+    type_query(&picker, "/f debug", cx);
+    assert_eq!(labels(&picker, cx), Vec::<String>::new());
+    cx.dispatch_action(ToggleIncludeIgnored);
+    cx.run_until_parked();
+    assert_eq!(labels(&picker, cx), vec!["file:debug.log"]);
+
+    type_query(&picker, "/t needle", cx);
+    cx.executor().advance_clock(TEXT_SEARCH_DEBOUNCE * 2);
+    cx.run_until_parked();
+    let mut text_labels = labels(&picker, cx);
+    text_labels.sort();
+    assert_eq!(
+        text_labels,
+        vec![
+            "text:debug.log:ignored needle",
+            "text:first.txt:alpha needle"
+        ]
+    );
+
+    // The toggle is remembered when Search Everywhere is opened again.
+    cx.dispatch_action(Toggle);
+    cx.run_until_parked();
+    let picker = open(&workspace, cx);
+    assert!(picker.read_with(cx, |picker, _| picker.delegate.include_ignored));
+
+    cx.dispatch_action(ToggleIncludeIgnored);
+    cx.executor().advance_clock(TEXT_SEARCH_DEBOUNCE * 2);
+    cx.run_until_parked();
+    assert_eq!(labels(&picker, cx), vec!["text:first.txt:alpha needle"]);
 }

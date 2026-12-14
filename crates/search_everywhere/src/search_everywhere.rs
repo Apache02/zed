@@ -28,12 +28,14 @@ use picker::{ErasedEditor, Picker, PickerDelegate};
 use project::{
     PathMatchCandidateSet, Project, ProjectPath, Symbol, WorktreeId, lsp_store::SymbolLocation,
 };
-use ui::{Divider, HighlightedLabel, ListItem, ListItemSpacing, prelude::*};
+use ui::{Divider, HighlightedLabel, ListItem, ListItemSpacing, Tooltip, prelude::*};
 use util::ResultExt;
 use workspace::{ModalView, Workspace};
 
 use query::{LinePosition, parse_scope_prefix, split_line_suffix};
+use settings::SeedQuerySetting;
 use text_search::TextMatch;
+use zed_actions::search::ToggleIncludeIgnored;
 
 actions!(
     search_everywhere,
@@ -52,6 +54,7 @@ const MODAL_WIDTH_REMS: f32 = 48.;
 const ALL_TAB_GROUP_LIMIT: usize = 8;
 const TAB_LIMIT: usize = 100;
 const RECENT_FILES_LIMIT: usize = 20;
+const MAX_SEED_QUERY_LENGTH: usize = 100;
 // Full-text search is expensive, so wait for the user to stop typing.
 const TEXT_SEARCH_DEBOUNCE: Duration = Duration::from_millis(150);
 
@@ -64,6 +67,7 @@ pub fn init(cx: &mut App) {
 struct LastSearch {
     tab: SearchTab,
     query: String,
+    include_ignored: bool,
 }
 
 impl Global for LastSearch {}
@@ -170,12 +174,14 @@ impl SearchEverywhere {
                 .map(|(project_path, _)| project_path)
                 .take(RECENT_FILES_LIMIT)
                 .collect();
+            let seed_query = Self::seed_query(workspace, window, cx);
             workspace.toggle_modal(window, cx, move |window, cx| {
                 Self::new(
                     weak_workspace,
                     project,
                     previous_focus_handle,
                     recent_paths,
+                    seed_query,
                     window,
                     cx,
                 )
@@ -183,11 +189,40 @@ impl SearchEverywhere {
         });
     }
 
+    /// The single-line text selected in the focused item (e.g. an editor or a
+    /// terminal in a dock), falling back to the active center pane's item.
+    fn seed_query(
+        workspace: &mut Workspace,
+        window: &mut Window,
+        cx: &mut Context<Workspace>,
+    ) -> Option<String> {
+        let focused_item = workspace.focused_pane(window, cx).read(cx).active_item();
+        let active_item = workspace
+            .active_item(cx)
+            .filter(|active| match &focused_item {
+                Some(focused) => focused.item_id() != active.item_id(),
+                None => true,
+            });
+
+        focused_item
+            .into_iter()
+            .chain(active_item)
+            .find_map(|item| {
+                let selection = item.to_searchable_item_handle(cx)?.query_suggestion(
+                    Some(SeedQuerySetting::Selection),
+                    window,
+                    cx,
+                );
+                sanitize_seed_query(&selection)
+            })
+    }
+
     fn new(
         workspace: WeakEntity<Workspace>,
         project: Entity<Project>,
         previous_focus_handle: FocusHandle,
         recent_paths: Vec<ProjectPath>,
+        seed_query: Option<String>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -205,10 +240,17 @@ impl SearchEverywhere {
             .collect();
         actions.sort_by(|left, right| left.name.cmp(&right.name));
 
-        let (last_tab, last_query) = cx
+        let (last_tab, last_query, include_ignored) = cx
             .try_global::<LastSearch>()
-            .map(|last_search| (last_search.tab, last_search.query.clone()))
+            .map(|last_search| {
+                (
+                    last_search.tab,
+                    last_search.query.clone(),
+                    last_search.include_ignored,
+                )
+            })
             .unwrap_or_default();
+        let initial_query = seed_query.unwrap_or(last_query);
 
         let mut delegate = SearchEverywhereDelegate::new(
             workspace,
@@ -218,12 +260,15 @@ impl SearchEverywhere {
             recent_paths,
         );
         delegate.tab = last_tab;
+        delegate.include_ignored = include_ignored;
         let picker = cx.new(|cx| {
-            Picker::uniform_list(delegate, window, cx).initial_width(rems(MODAL_WIDTH_REMS))
+            Picker::uniform_list(delegate, window, cx)
+                .initial_width(rems(MODAL_WIDTH_REMS))
+                .show_scrollbar(true)
         });
-        if !last_query.is_empty() {
+        if !initial_query.is_empty() {
             picker.update(cx, |picker, cx| {
-                picker.set_query(&last_query, window, cx);
+                picker.set_query(&initial_query, window, cx);
                 picker.select_query(window, cx);
             });
         }
@@ -250,6 +295,26 @@ impl SearchEverywhere {
             switch_tab(picker, tab, window, cx);
         });
     }
+
+    fn toggle_include_ignored(
+        &mut self,
+        _: &ToggleIncludeIgnored,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.picker.update(cx, |picker, cx| {
+            picker.delegate.include_ignored = !picker.delegate.include_ignored;
+            picker.refresh(window, cx);
+        });
+    }
+}
+
+fn sanitize_seed_query(selection: &str) -> Option<String> {
+    let query = selection.trim();
+    if query.is_empty() || query.contains('\n') {
+        return None;
+    }
+    Some(query.chars().take(MAX_SEED_QUERY_LENGTH).collect())
 }
 
 impl Render for SearchEverywhere {
@@ -258,6 +323,7 @@ impl Render for SearchEverywhere {
             .key_context("SearchEverywhere")
             .on_action(cx.listener(Self::next_tab))
             .on_action(cx.listener(Self::previous_tab))
+            .on_action(cx.listener(Self::toggle_include_ignored))
             .child(self.picker.clone())
     }
 }
@@ -370,6 +436,7 @@ pub struct SearchEverywhereDelegate {
     actions: Vec<ActionEntry>,
     recent_paths: Vec<ProjectPath>,
     tab: SearchTab,
+    include_ignored: bool,
     matches: Vec<SearchMatch>,
     groups: Vec<(Group, Range<usize>)>,
     // Lets `update_matches` tell typing apart from a refresh after switching tabs.
@@ -394,6 +461,7 @@ impl SearchEverywhereDelegate {
             actions,
             recent_paths,
             tab: SearchTab::default(),
+            include_ignored: false,
             matches: Vec::new(),
             groups: Vec::new(),
             last_raw_query: String::new(),
@@ -414,7 +482,7 @@ impl SearchEverywhereDelegate {
             .visible_worktrees(cx)
             .map(|worktree| PathMatchCandidateSet {
                 snapshot: worktree.read(cx).snapshot(),
-                include_ignored: false,
+                include_ignored: self.include_ignored,
                 include_root_name,
                 candidates: project::Candidates::Files,
             })
@@ -542,6 +610,28 @@ impl SearchEverywhereDelegate {
             anyhow::Ok(())
         })
         .detach_and_log_err(cx);
+    }
+
+    fn render_include_ignored_button(
+        &self,
+        editor: &Arc<dyn ErasedEditor>,
+        cx: &App,
+    ) -> IconButton {
+        let focus_handle = editor.focus_handle(cx);
+        let tooltip_label = if self.include_ignored {
+            "Exclude Ignored Files"
+        } else {
+            "Include Ignored Files"
+        };
+        IconButton::new("search-everywhere-include-ignored", IconName::FileIgnored)
+            .icon_size(IconSize::Small)
+            .toggle_state(self.include_ignored)
+            .tooltip(move |_window, cx| {
+                Tooltip::for_action_in(tooltip_label, &ToggleIncludeIgnored, &focus_handle, cx)
+            })
+            .on_click(|_, window, cx| {
+                window.dispatch_action(ToggleIncludeIgnored.boxed_clone(), cx)
+            })
     }
 
     fn switch_tab_from_picker(
@@ -718,12 +808,20 @@ impl PickerDelegate for SearchEverywhereDelegate {
                         })),
                 )
                 .child(
-                    h_flex()
-                        .h_9()
-                        .px_2p5()
-                        .flex_none()
-                        .overflow_hidden()
-                        .child(div().flex_1().child(editor.render(window, cx))),
+                    div().p_1p5().flex_none().child(
+                        // Same look as the query input of project search.
+                        h_flex()
+                            .min_h_8()
+                            .pl_2()
+                            .pr_1()
+                            .gap_1()
+                            .border_1()
+                            .border_color(cx.theme().colors().border)
+                            .rounded_md()
+                            .overflow_hidden()
+                            .child(div().flex_1().child(editor.render(window, cx)))
+                            .child(self.render_include_ignored_button(editor, cx)),
+                    ),
                 )
                 .child(Divider::horizontal()),
         )
@@ -756,6 +854,7 @@ impl PickerDelegate for SearchEverywhereDelegate {
         cx.set_global(LastSearch {
             tab: self.tab,
             query: raw_query.clone(),
+            include_ignored: self.include_ignored,
         });
 
         let tab = self.tab;
@@ -790,6 +889,7 @@ impl PickerDelegate for SearchEverywhereDelegate {
         };
         let executor = cx.background_executor().clone();
         let project = self.project.clone();
+        let include_ignored = self.include_ignored;
         let candidate_sets = if tab.includes_files() {
             self.path_candidate_sets(cx)
         } else {
@@ -816,10 +916,11 @@ impl PickerDelegate for SearchEverywhereDelegate {
                 if cancel_flag.load(Ordering::Acquire) {
                     return;
                 }
-                let text_matches = text_search::search(project, query, limit, &cancel_flag, cx)
-                    .await
-                    .log_err()
-                    .unwrap_or_default();
+                let text_matches =
+                    text_search::search(project, query, include_ignored, limit, &cancel_flag, cx)
+                        .await
+                        .log_err()
+                        .unwrap_or_default();
                 results.push(
                     Group::Text,
                     text_matches.into_iter().map(SearchMatch::Text).collect(),
