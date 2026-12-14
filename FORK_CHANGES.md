@@ -101,6 +101,14 @@ update this file in the same branch. The exact commits are in `git log upstream-
 - The shared tab lives in the `file_preview` crate; `editor` and `workspace` have
   small changes so that these tabs are restored after a restart.
 
+## Image viewer
+
+- An image can be dragged (with the mouse or the scroll wheel) only along an axis on which
+  it is larger than the tab. It stops at its edges, so no empty space appears next to it.
+  Along an axis on which it fits, it stays centered, also after zooming out or resizing.
+- Scrollbars appear along those axes and follow the editor's `scrollbar.show` setting.
+- The hand cursor is shown only when there is somewhere to drag.
+
 ## Project panel
 
 - Optional toolbar to expand all, collapse all and reveal the active file:
