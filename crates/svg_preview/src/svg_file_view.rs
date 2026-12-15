@@ -1,8 +1,10 @@
+use std::any::TypeId;
 use std::path::Path;
 
 use editor::Editor;
 use file_preview::{FilePreview, FilePreviewView, ViewMode};
-use gpui::{App, AppContext as _, Entity, Window};
+use gpui::{AnyEntity, App, AppContext as _, Entity, FocusHandle, Window};
+use image_viewer::ImageViewport;
 use language::Buffer;
 use project::Project;
 use workspace::Workspace;
@@ -42,6 +44,19 @@ impl FilePreview for SvgPreview {
         cx.new(|cx| SvgImage::new(Some(buffer), window, cx))
     }
 
+    fn preview_focus_handle(preview: &Entity<SvgImage>, cx: &App) -> Option<FocusHandle> {
+        Some(preview.read(cx).viewport().read(cx).focus_handle().clone())
+    }
+
+    fn preview_act_as_type(
+        preview: &Entity<SvgImage>,
+        type_id: TypeId,
+        cx: &App,
+    ) -> Option<AnyEntity> {
+        (type_id == TypeId::of::<ImageViewport>())
+            .then(|| preview.read(cx).viewport().clone().into())
+    }
+
     fn set_preview_hidden(
         preview: &Entity<SvgImage>,
         hidden: bool,
@@ -54,7 +69,7 @@ impl FilePreview for SvgPreview {
 
 #[cfg(test)]
 mod tests {
-    use std::cell::Cell;
+    use std::cell::{Cell, RefCell};
     use std::path::Path;
     use std::rc::Rc;
     use std::sync::Arc;
@@ -80,6 +95,7 @@ mod tests {
     };
 
     use super::SvgFileView;
+    use image_viewer::ImageViewport;
     use workspace::item::{Item as _, SerializableItem as _};
 
     const SVG: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" width="4" height="4"/>"#;
@@ -321,6 +337,28 @@ mod tests {
 
         set_mode(&view, ViewMode::Rendered, &multi_workspace, cx);
         cx.update(|cx| assert!(item.to_searchable_item_handle(cx).is_none()));
+    }
+
+    #[gpui::test]
+    async fn test_zoom_controls_find_image_only_while_shown(cx: &mut TestAppContext) {
+        let (_fs, project, _workspace, multi_workspace) = svg_workspace(cx).await;
+        let item = open(cx, &project, &multi_workspace, "a.svg").await;
+        let view = item.downcast::<SvgFileView>().unwrap();
+
+        for mode in [ViewMode::Split, ViewMode::Rendered] {
+            set_mode(&view, mode, &multi_workspace, cx);
+            cx.update(|cx| {
+                let image = view.read(cx).preview().unwrap().read(cx);
+                assert_eq!(
+                    item.act_as::<ImageViewport>(cx),
+                    Some(image.viewport().clone()),
+                    "{mode:?}"
+                );
+            });
+        }
+
+        set_mode(&view, ViewMode::Text, &multi_workspace, cx);
+        cx.update(|cx| assert_eq!(item.act_as::<ImageViewport>(cx), None));
     }
 
     async fn persisted_workspace_id(
@@ -621,5 +659,65 @@ mod tests {
 
         set_mode(&view, ViewMode::Text, &multi_workspace, cx);
         assert_eq!(searchable.get(), Some(true), "Text searches the editor");
+    }
+
+    /// Records the viewport the toolbar's zoom controls would find in the pane's active item.
+    struct ViewportRecorder(Rc<RefCell<Option<Entity<ImageViewport>>>>);
+
+    impl EventEmitter<ToolbarItemEvent> for ViewportRecorder {}
+
+    impl Render for ViewportRecorder {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            gpui::Empty
+        }
+    }
+
+    impl ToolbarItemView for ViewportRecorder {
+        fn set_active_pane_item(
+            &mut self,
+            item: Option<&dyn ItemHandle>,
+            _: &mut Window,
+            cx: &mut Context<Self>,
+        ) -> ToolbarItemLocation {
+            *self.0.borrow_mut() = item.and_then(|item| item.act_as::<ImageViewport>(cx));
+            ToolbarItemLocation::Hidden
+        }
+    }
+
+    #[gpui::test]
+    async fn test_opened_image_has_zoom_controls_and_focus(cx: &mut TestAppContext) {
+        let (_fs, project, workspace, multi_workspace) = svg_workspace(cx).await;
+        let found = Rc::new(RefCell::new(None));
+        multi_workspace
+            .update(cx, |_, window, cx| {
+                let recorder = cx.new(|_| ViewportRecorder(found.clone()));
+                let toolbar = workspace.read(cx).active_pane().read(cx).toolbar().clone();
+                toolbar.update(cx, |toolbar, cx| toolbar.add_item(recorder, window, cx));
+            })
+            .unwrap();
+        let viewport = |view: &Entity<SvgFileView>, cx: &TestAppContext| {
+            cx.read(|cx| {
+                let image = view.read(cx).preview().unwrap().read(cx);
+                image.viewport().clone()
+            })
+        };
+
+        let split = open_view(cx, &project, &multi_workspace, "a.svg").await;
+        assert_eq!(mode(&split, cx), ViewMode::Split);
+        assert_eq!(*found.borrow(), Some(viewport(&split, cx)));
+
+        set_mode(&split, ViewMode::Rendered, &multi_workspace, cx);
+        let rendered = open_view(cx, &project, &multi_workspace, "B.SVG").await;
+        assert_eq!(mode(&rendered, cx), ViewMode::Rendered);
+        let rendered_viewport = viewport(&rendered, cx);
+        assert_eq!(*found.borrow(), Some(rendered_viewport.clone()));
+        multi_workspace
+            .update(cx, |_, window, cx| {
+                assert!(
+                    rendered_viewport.read(cx).focus_handle().is_focused(window),
+                    "zoom keys work without clicking the image first"
+                );
+            })
+            .unwrap();
     }
 }
