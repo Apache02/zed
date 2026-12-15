@@ -85,6 +85,16 @@ pub trait FilePreview: 'static + Sized {
         None
     }
 
+    /// What the tab answers to [`Item::act_as_type`] for the preview while the preview is shown,
+    /// so that toolbar items can find parts of it.
+    fn preview_act_as_type(
+        _preview: &Entity<Self::Preview>,
+        _type_id: TypeId,
+        _cx: &App,
+    ) -> Option<AnyEntity> {
+        None
+    }
+
     /// Called when [`ViewMode::Text`] hides the preview or another mode shows it again. A hidden
     /// preview should put off updating to the file's edits until it's shown.
     fn set_preview_hidden(
@@ -305,14 +315,14 @@ impl<P: FilePreview> FilePreviewView<P> {
             let focus_handle = self.focus_handle(cx);
             window.focus(&focus_handle, cx);
         }
-        self.after_mode_change(window, cx);
+        self.update_preview_and_toolbar(window, cx);
         cx.notify();
     }
 
     /// Builds the preview the first time the mode shows it, and refreshes the toolbar: items such
     /// as the search bar take what they work on from the item when it becomes active, and what the
     /// tab searches depends on the mode.
-    fn after_mode_change(&self, window: &mut Window, cx: &mut Context<Self>) {
+    fn update_preview_and_toolbar(&self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(workspace) = self.workspace.upgrade() else {
             return;
         };
@@ -705,8 +715,12 @@ impl<P: FilePreview> Item for FilePreviewView<P> {
             Some(self.editor.clone().into())
         } else if type_id == TypeId::of::<MultiBuffer>() {
             Some(self.editor.read(cx).buffer().clone().into())
-        } else {
+        } else if self.mode == ViewMode::Text {
             None
+        } else {
+            self.preview
+                .as_ref()
+                .and_then(|preview| P::preview_act_as_type(preview, type_id, cx))
         }
     }
 
@@ -732,8 +746,9 @@ impl<P: FilePreview> Item for FilePreviewView<P> {
         cx: &mut Context<Self>,
     ) {
         self.workspace = workspace.weak_handle();
-        if self.mode != ViewMode::Text {
-            self.ensure_preview(workspace, window, cx);
+        // The pane has already shown this tab to the toolbar and focused it, without a preview.
+        if self.mode != ViewMode::Text && self.preview.is_none() {
+            self.update_preview_and_toolbar(window, cx);
         }
         self.editor.update(cx, |editor, cx| {
             editor.added_to_workspace(workspace, window, cx)

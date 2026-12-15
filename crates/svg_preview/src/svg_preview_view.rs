@@ -1,3 +1,4 @@
+use std::any::TypeId;
 use std::mem;
 use std::path::Path;
 use std::sync::Arc;
@@ -5,9 +6,11 @@ use std::time::Duration;
 
 use file_icons::FileIcons;
 use gpui::{
-    App, Context, Entity, EventEmitter, FocusHandle, Focusable, IntoElement, ParentElement, Render,
-    RenderImage, Styled, Subscription, Task, WeakEntity, Window, div, img,
+    AnyEntity, App, Context, Entity, EventEmitter, FocusHandle, Focusable, ImageSource,
+    IntoElement, ParentElement, Pixels, Render, RenderImage, SMOOTH_SVG_SCALE_FACTOR, Size, Styled,
+    Subscription, Task, WeakEntity, Window, div, px, size,
 };
+use image_viewer::ImageViewport;
 use language::{Buffer, BufferEvent};
 use multi_buffer::MultiBuffer;
 use project::ProjectPath;
@@ -22,15 +25,26 @@ use crate::{OpenFollowingPreview, OpenPreview, OpenPreviewToTheSide};
 pub struct SvgImage {
     buffer: Option<Entity<Buffer>>,
     current_svg: Option<Result<Arc<RenderImage>, SharedString>>,
+    /// The scale `current_svg` was rendered at.
+    render_scale: f32,
+    /// The image size at 100% zoom.
+    image_size: Option<Size<Pixels>>,
+    viewport: Entity<ImageViewport>,
     hidden: bool,
     /// The buffer changed while the image was hidden.
     stale: bool,
     _refresh: Task<()>,
     _buffer_subscription: Option<Subscription>,
+    _viewport_subscription: Subscription,
 }
 
-/// Rendering takes the whole image, so typing waits for a pause instead of rendering every key.
+/// Rendering takes the whole image, so typing and zooming wait for a pause instead of
+/// rendering every key or wheel step.
 const RENDER_DEBOUNCE: Duration = Duration::from_millis(200);
+
+/// The longest side of the rendered bitmap, in device pixels, so that deep zoom into a
+/// large image doesn't ask for a texture the GPU can't hold. Past it the bitmap is stretched.
+const MAX_RENDER_SIZE: f32 = 8192.0;
 
 impl SvgImage {
     pub fn new(
@@ -38,13 +52,23 @@ impl SvgImage {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        let viewport = cx.new(ImageViewport::new);
+        let viewport_subscription = cx.observe_in(&viewport, window, |this, _, window, cx| {
+            if this.needs_rerender(window, cx) {
+                this.render_image(true, window, cx);
+            }
+        });
         let mut this = Self {
             buffer: None,
             current_svg: None,
+            render_scale: 1.0,
+            image_size: None,
+            viewport,
             hidden: false,
             stale: false,
             _refresh: Task::ready(()),
             _buffer_subscription: None,
+            _viewport_subscription: viewport_subscription,
         };
         this.set_buffer(buffer, window, cx);
         this
@@ -52,6 +76,24 @@ impl SvgImage {
 
     pub fn buffer(&self) -> Option<&Entity<Buffer>> {
         self.buffer.as_ref()
+    }
+
+    pub fn viewport(&self) -> &Entity<ImageViewport> {
+        &self.viewport
+    }
+
+    /// The scale to render at for a sharp image at the current zoom, before [`capped_scale`].
+    fn zoom_scale(&self, window_scale: f32, cx: &App) -> f32 {
+        self.viewport.read(cx).zoom_level() * window_scale
+    }
+
+    fn needs_rerender(&self, window: &Window, cx: &App) -> bool {
+        let Some(image_size) = self.image_size else {
+            return false;
+        };
+        let target_scale = capped_scale(self.zoom_scale(window.scale_factor(), cx), image_size);
+        matches!(self.current_svg, Some(Ok(_)))
+            && (target_scale - self.render_scale).abs() > self.render_scale * 0.01
     }
 
     pub fn set_buffer(
@@ -64,6 +106,12 @@ impl SvgImage {
             .as_ref()
             .map(|buffer| Self::create_buffer_subscription(buffer, window, cx));
         self.buffer = buffer;
+        // Another file: open it the way an image opens, not at the last file's zoom.
+        self.image_size = None;
+        self.viewport.update(cx, |viewport, cx| {
+            viewport.set_image_size(None, cx);
+            viewport.fit_on_next_layout(cx);
+        });
         if self.buffer.is_some() {
             self.render_image(false, window, cx);
         } else {
@@ -109,24 +157,29 @@ impl SvgImage {
             self._refresh = Task::ready(());
             return;
         }
-        const SCALE_FACTOR: f32 = 1.0;
-
         let renderer = cx.svg_renderer();
+        let window_scale = window.scale_factor();
         self._refresh = cx.spawn_in(window, async move |this, cx| {
             if debounce {
                 cx.background_executor().timer(RENDER_DEBOUNCE).await;
             }
-            let Ok(Some(content)) = this.read_with(cx, |image, cx| {
-                image
-                    .buffer
-                    .as_ref()
-                    .map(|buffer| buffer.read(cx).snapshot())
+            let Ok(Some((content, zoom_scale))) = this.read_with(cx, |image, cx| {
+                let content = image.buffer.as_ref()?.read(cx).snapshot();
+                Some((content, image.zoom_scale(window_scale, cx)))
             }) else {
                 return;
             };
             let result = cx
                 .background_spawn(async move {
-                    renderer.render_single_frame(content.text().as_bytes(), SCALE_FACTOR)
+                    let bytes = content.text();
+                    let bytes = bytes.as_bytes();
+                    let image_size = svg_size(bytes)?;
+                    let scale = capped_scale(zoom_scale, image_size);
+                    Ok::<_, usvg::Error>(RenderedSvg {
+                        image: renderer.render_single_frame(bytes, scale)?,
+                        image_size,
+                        scale,
+                    })
                 })
                 .await;
 
@@ -140,46 +193,81 @@ impl SvgImage {
 
     fn set_current(
         &mut self,
-        image: Option<Result<Arc<RenderImage>, SharedString>>,
+        rendered: Option<Result<RenderedSvg, SharedString>>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if let Some(Ok(image)) = mem::replace(&mut self.current_svg, image) {
+        let current = rendered.map(|rendered| {
+            rendered.map(|rendered| {
+                self.render_scale = rendered.scale;
+                self.image_size = Some(rendered.image_size);
+                self.viewport.update(cx, |viewport, cx| {
+                    viewport.set_image_size(Some(rendered.image_size), cx);
+                });
+                rendered.image
+            })
+        });
+        if let Some(Ok(image)) = mem::replace(&mut self.current_svg, current) {
             window.drop_image(image).ok();
         }
         cx.notify();
     }
 }
 
+struct RenderedSvg {
+    image: Arc<RenderImage>,
+    /// The image size at 100% zoom.
+    image_size: Size<Pixels>,
+    scale: f32,
+}
+
+/// The size the SVG gives itself. Not taken from the rendered bitmap, whose size is rounded to
+/// whole pixels, so that the image doesn't shift when it's rendered again at another zoom.
+fn svg_size(bytes: &[u8]) -> Result<Size<Pixels>, usvg::Error> {
+    let tree = usvg::Tree::from_data(bytes, &usvg::Options::default())?;
+    Ok(size(px(tree.size().width()), px(tree.size().height())))
+}
+
+fn capped_scale(scale: f32, image_size: Size<Pixels>) -> f32 {
+    // The renderer draws at a multiple of the scale it's given, to smooth edges.
+    let longest_side = f32::from(image_size.width.max(image_size.height)) * SMOOTH_SVG_SCALE_FACTOR;
+    if longest_side > 0.0 {
+        scale.min(MAX_RENDER_SIZE / longest_side)
+    } else {
+        scale
+    }
+}
+
 impl EventEmitter<file_preview::PreviewRequest> for SvgImage {}
 
 impl Render for SvgImage {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let message = match self.current_svg.clone() {
+            Some(Ok(image)) => {
+                return ImageViewport::render(
+                    &self.viewport,
+                    move |_, _| ImageSource::Render(image),
+                    window,
+                    cx,
+                )
+                .into_any_element();
+            }
+            Some(Err(error)) => error,
+            None => "No SVG file selected".into(),
+        };
+        // Tracks the viewport's focus handle so the tab can still be focused without an image.
         v_flex()
+            .track_focus(self.viewport.read(cx).focus_handle())
             .size_full()
             .bg(cx.theme().colors().editor_background)
-            .flex()
             .justify_center()
             .items_center()
-            .map(|this| match self.current_svg.clone() {
-                Some(Ok(image)) => {
-                    this.child(img(image).max_w_full().max_h_full().with_fallback(|| {
-                        h_flex()
-                            .p_4()
-                            .gap_2()
-                            .child(Icon::new(IconName::Warning))
-                            .child("Failed to load SVG image")
-                            .into_any_element()
-                    }))
-                }
-                Some(Err(e)) => this.child(div().p_4().child(e).into_any_element()),
-                None => this.child(div().p_4().child("No SVG file selected")),
-            })
+            .child(div().p_4().child(message))
+            .into_any_element()
     }
 }
 
 pub struct SvgPreviewView {
-    focus_handle: FocusHandle,
     image: Entity<SvgImage>,
     _workspace_subscription: Option<Subscription>,
 }
@@ -213,7 +301,6 @@ impl SvgPreviewView {
             let image = cx.new(|cx| SvgImage::new(buffer, window, cx));
 
             Self {
-                focus_handle: cx.focus_handle(),
                 image,
                 _workspace_subscription: workspace_subscription,
             }
@@ -413,19 +500,23 @@ impl SvgPreviewView {
 }
 
 impl Render for SvgPreviewView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
         div()
             .id("SvgPreview")
             .key_context("SvgPreview")
-            .track_focus(&self.focus_handle(cx))
             .size_full()
             .child(self.image.clone())
     }
 }
 
 impl Focusable for SvgPreviewView {
-    fn focus_handle(&self, _cx: &App) -> FocusHandle {
-        self.focus_handle.clone()
+    fn focus_handle(&self, cx: &App) -> FocusHandle {
+        self.image
+            .read(cx)
+            .viewport()
+            .read(cx)
+            .focus_handle()
+            .clone()
     }
 }
 
@@ -454,6 +545,21 @@ impl Item for SvgPreviewView {
     }
 
     fn to_item_events(_event: &Self::Event, _f: &mut dyn FnMut(workspace::item::ItemEvent)) {}
+
+    fn act_as_type<'a>(
+        &'a self,
+        type_id: TypeId,
+        self_handle: &'a Entity<Self>,
+        cx: &'a App,
+    ) -> Option<AnyEntity> {
+        if type_id == TypeId::of::<Self>() {
+            Some(self_handle.clone().into())
+        } else if type_id == TypeId::of::<ImageViewport>() {
+            Some(self.image.read(cx).viewport().clone().into())
+        } else {
+            None
+        }
+    }
 }
 
 #[cfg(test)]
@@ -468,10 +574,33 @@ mod tests {
     use util::path;
     use util::rel_path::rel_path;
 
-    use super::{RENDER_DEBOUNCE, SvgImage};
+    use gpui::{px, size};
+    use image_viewer::ZoomIn;
+
+    use super::{MAX_RENDER_SIZE, RENDER_DEBOUNCE, SvgImage};
 
     const SVG: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" width="4" height="4"/>"#;
     const OTHER_SVG: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" width="8" height="8"/>"#;
+    const WIDE_SVG: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" width="8192" height="2"/>"#;
+
+    fn bitmap_width(image: &Entity<SvgImage>, cx: &VisualTestContext) -> i32 {
+        cx.read(|cx| match image.read(cx).current() {
+            Some(Ok(render_image)) => render_image.size(0).width.0,
+            other => panic!(
+                "expected a rendered image, got {:?}",
+                other.map(|r| r.is_ok())
+            ),
+        })
+    }
+
+    fn zoom_in(image: &Entity<SvgImage>, times: usize, cx: &mut VisualTestContext) {
+        let viewport = cx.read(|cx| image.read(cx).viewport().clone());
+        for _ in 0..times {
+            viewport.update_in(cx, |viewport, window, cx| {
+                viewport.zoom_in(&ZoomIn, window, cx)
+            });
+        }
+    }
 
     fn init_test(cx: &mut TestAppContext) {
         cx.update(|cx| {
@@ -504,6 +633,46 @@ mod tests {
         let buffer = cx.new(|cx| Buffer::local(SVG, cx));
         let (image, cx) = image_view(buffer, cx);
         assert_eq!(rendered(&image, cx), Some(Ok(())));
+    }
+
+    #[gpui::test]
+    async fn test_zooming_in_renders_svg_at_higher_scale(cx: &mut TestAppContext) {
+        init_test(cx);
+        let buffer = cx.new(|cx| Buffer::local(SVG, cx));
+        let (image, cx) = image_view(buffer, cx);
+        let width_before = bitmap_width(&image, cx);
+
+        zoom_in(&image, 8, cx);
+        cx.run_until_parked();
+        assert_eq!(
+            bitmap_width(&image, cx),
+            width_before,
+            "waits for a pause in zooming"
+        );
+
+        cx.executor().advance_clock(RENDER_DEBOUNCE);
+        cx.run_until_parked();
+        assert!(
+            bitmap_width(&image, cx) > width_before * 2,
+            "zooming in 8 steps of 10% should more than double the rendered bitmap"
+        );
+        assert_eq!(
+            cx.read(|cx| image.read(cx).image_size),
+            Some(size(px(4.), px(4.))),
+            "the image size at 100% zoom doesn't depend on the render scale"
+        );
+    }
+
+    #[gpui::test]
+    async fn test_render_size_is_capped(cx: &mut TestAppContext) {
+        init_test(cx);
+        let buffer = cx.new(|cx| Buffer::local(WIDE_SVG, cx));
+        let (image, cx) = image_view(buffer, cx);
+
+        zoom_in(&image, 10, cx);
+        cx.executor().advance_clock(RENDER_DEBOUNCE);
+        cx.run_until_parked();
+        assert!(bitmap_width(&image, cx) as f32 <= MAX_RENDER_SIZE);
     }
 
     #[gpui::test]

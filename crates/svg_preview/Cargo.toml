@@ -19,9 +19,11 @@ multi_buffer.workspace = true
 file_icons.workspace = true
 file_preview.workspace = true
 gpui.workspace = true
+image_viewer.workspace = true
 language.workspace = true
 project.workspace = true
 ui.workspace = true
+usvg.workspace = true
 workspace.workspace = true
 zed_actions.workspace = true
 

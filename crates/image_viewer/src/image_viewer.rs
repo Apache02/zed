@@ -1,21 +1,19 @@
 mod image_info;
 mod image_viewer_settings;
+mod image_viewport;
 
-use std::{cell::RefCell, path::Path, rc::Rc, sync::Arc};
+use std::{any::TypeId, path::Path, sync::Arc};
 
 use anyhow::Context as _;
 use editor::{
-    Editor, EditorEvent, EditorSettings, EditorSettingsScrollbarProxy, RevealInFileManager,
-    actions::SelectAll, items::entry_git_aware_label_color,
+    Editor, EditorEvent, EditorSettings, RevealInFileManager, actions::SelectAll,
+    items::entry_git_aware_label_color,
 };
 use file_icons::FileIcons;
 use gpui::{
-    AnyElement, App, Bounds, Context, DispatchPhase, Element, ElementId, Entity, EventEmitter,
-    FocusHandle, Focusable, Font, GlobalElementId, ImageSource, InspectorElementId,
-    InteractiveElement, IntoElement, LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent,
-    MouseUpEvent, ParentElement, PinchEvent, Pixels, Point, Render, RenderImage, ScrollDelta,
-    ScrollEvent, Size, Style, Styled, Subscription, Task, WeakEntity, Window, actions,
-    checkerboard, div, img, point, px, size,
+    AnyElement, AnyEntity, App, Context, Entity, EventEmitter, FocusHandle, Focusable, Font,
+    ImageSource, InteractiveElement, IntoElement, MouseButton, ParentElement, Pixels, Render,
+    RenderImage, Size, Styled, Subscription, Task, WeakEntity, Window, actions, div, px, size,
 };
 use language::File as _;
 use persistence::ImageViewerDb;
@@ -24,7 +22,7 @@ use project::{
 };
 use settings::Settings;
 use theme_settings::ThemeSettings;
-use ui::{ScrollAxes, ScrollableHandle, Scrollbars, Tooltip, WithScrollbar, prelude::*};
+use ui::{Tooltip, prelude::*};
 use util::{ResultExt as _, paths::PathExt};
 use workspace::{
     ItemId, ItemSettings, Pane, ToolbarItemEvent, ToolbarItemLocation, ToolbarItemView, Workspace,
@@ -35,6 +33,8 @@ use workspace::{
 
 pub use crate::image_info::*;
 pub use crate::image_viewer_settings::*;
+pub use crate::image_viewport::ImageViewport;
+use crate::image_viewport::{MAX_ZOOM, MIN_ZOOM};
 
 actions!(
     image_viewer,
@@ -52,11 +52,6 @@ actions!(
     ]
 );
 
-const MIN_ZOOM: f32 = 0.1;
-const MAX_ZOOM: f32 = 20.0;
-const ZOOM_STEP: f32 = 1.1;
-const SCROLL_LINE_MULTIPLIER: f32 = 20.0;
-const BASE_SQUARE_SIZE: f32 = 32.0;
 const ZOOM_EDITOR_MIN_DIGITS: usize = 3; // Reserve room for common values like 100%.
 const ZOOM_EDITOR_MAX_DIGITS: usize = 4; // MAX_ZOOM is 2000%.
 const ZOOM_EDITOR_APPROX_CHAR_WIDTH: f32 = 8.0; // Approximate width of one small UI digit.
@@ -65,12 +60,7 @@ const ZOOM_EDITOR_HORIZONTAL_PADDING: f32 = 12.0; // Extra room for cursor and e
 pub struct ImageView {
     image_item: Entity<ImageItem>,
     project: Entity<Project>,
-    focus_handle: FocusHandle,
-    zoom_level: f32,
-    scroll_handle: ImageScrollHandle,
-    last_mouse_position: Option<Point<Pixels>>,
-    container_bounds: Option<Bounds<Pixels>>,
-    image_size: Option<(u32, u32)>,
+    viewport: Entity<ImageViewport>,
     pending_image: Option<Arc<gpui::Image>>,
     displayed_image: Option<DisplayedImage>,
 }
@@ -81,104 +71,41 @@ struct DisplayedImage {
     render_image: Arc<RenderImage>,
 }
 
-/// Shared with the scrollbars, which read and set the scroll position through it.
-#[derive(Clone, Default)]
-struct ImageScrollHandle(Rc<RefCell<ImageScrollState>>);
-
-#[derive(Clone, Default)]
-struct ImageScrollState {
-    /// Offset of the image center from the viewport center.
-    pan_offset: Point<Pixels>,
-    content_size: Size<Pixels>,
-    viewport: Bounds<Pixels>,
-}
-
-impl ImageScrollState {
-    fn max_offset(&self) -> Point<Pixels> {
-        point(
-            (self.content_size.width - self.viewport.size.width).max(Pixels::ZERO),
-            (self.content_size.height - self.viewport.size.height).max(Pixels::ZERO),
-        )
-    }
-
-    /// An axis on which the image fits stays centered; on any other axis the image
-    /// edges may not move inside the viewport.
-    fn constrain(&mut self) {
-        let max_pan = self.max_offset() / 2.0;
-        self.pan_offset = point(
-            self.pan_offset.x.clamp(-max_pan.x, max_pan.x),
-            self.pan_offset.y.clamp(-max_pan.y, max_pan.y),
-        );
-    }
-}
-
-impl ImageScrollHandle {
-    fn pan_offset(&self) -> Point<Pixels> {
-        self.0.borrow().pan_offset
-    }
-
-    fn set_pan_offset(&self, pan_offset: Point<Pixels>) {
-        let mut state = self.0.borrow_mut();
-        state.pan_offset = pan_offset;
-        state.constrain();
-    }
-
-    fn update_layout(&self, content_size: Size<Pixels>, viewport: Option<Bounds<Pixels>>) {
-        let mut state = self.0.borrow_mut();
-        state.content_size = content_size;
-        if let Some(viewport) = viewport {
-            state.viewport = viewport;
-        }
-        state.constrain();
-    }
-}
-
-impl ScrollableHandle for ImageScrollHandle {
-    fn max_offset(&self) -> Point<Pixels> {
-        self.0.borrow().max_offset()
-    }
-
-    fn set_offset(&self, offset: Point<Pixels>) {
-        self.set_pan_offset(offset + self.max_offset() / 2.0);
-    }
-
-    fn offset(&self) -> Point<Pixels> {
-        self.pan_offset() - self.max_offset() / 2.0
-    }
-
-    fn viewport(&self) -> Bounds<Pixels> {
-        self.0.borrow().viewport
-    }
-}
-
 impl ImageView {
-    fn is_dragging(&self) -> bool {
-        self.last_mouse_position.is_some()
+    pub fn viewport(&self) -> &Entity<ImageViewport> {
+        &self.viewport
     }
 
-    fn can_pan(&self) -> bool {
-        self.scroll_handle.max_offset() != Point::default()
+    fn image_size(image_item: &Entity<ImageItem>, cx: &App) -> Option<Size<Pixels>> {
+        image_item
+            .read(cx)
+            .image_metadata
+            .map(|metadata| size(px(metadata.width as f32), px(metadata.height as f32)))
     }
 
-    fn scaled_image_size(&self) -> Size<Pixels> {
-        self.image_size
-            .map(|(width, height)| {
-                size(
-                    px(width as f32 * self.zoom_level),
-                    px(height as f32 * self.zoom_level),
-                )
-            })
-            .unwrap_or_default()
-    }
+    /// The image to draw: the decoded one once it's ready, the source image until then.
+    fn image_source(&mut self, window: &mut Window, cx: &mut Context<Self>) -> ImageSource {
+        let image = self.image_item.read(cx).image.clone();
+        if let Some(displayed_image) = self
+            .displayed_image
+            .as_ref()
+            .filter(|displayed| displayed.source_image.id() == image.id())
+        {
+            let render_image = displayed_image.render_image.clone();
+            if let Some(pending_image) = self.pending_image.take() {
+                pending_image.release_asset(cx);
+            }
+            return ImageSource::Render(render_image);
+        }
 
-    fn update_scroll_layout(&self) {
-        self.scroll_handle
-            .update_layout(self.scaled_image_size(), self.container_bounds);
-    }
-
-    fn pan_by(&mut self, delta: Point<Pixels>) {
-        self.scroll_handle
-            .set_pan_offset(self.scroll_handle.pan_offset() + delta);
+        let render_image = image.clone().use_render_image(window, cx);
+        self.update_displayed_image(&image, render_image, window, cx);
+        match self.displayed_image.as_ref() {
+            Some(displayed_image) if displayed_image.source_image.id() == image.id() => {
+                ImageSource::Render(displayed_image.render_image.clone())
+            }
+            _ => ImageSource::Image(image),
+        }
     }
 
     fn update_displayed_image(
@@ -271,24 +198,27 @@ impl ImageView {
         let _render_image = pending_image.clone().get_render_image(window, cx);
 
         Self::register_callbacks(&image_item, &project, cx);
-
-        let image_size = image_item
-            .read(cx)
-            .image_metadata
-            .map(|m| (m.width, m.height));
+        let viewport = Self::new_viewport(&image_item, cx);
 
         Self {
             image_item,
             project,
-            focus_handle: cx.focus_handle(),
-            zoom_level: 1.0,
-            scroll_handle: ImageScrollHandle::default(),
-            last_mouse_position: None,
-            container_bounds: None,
-            image_size,
+            viewport,
             pending_image: Some(pending_image),
             displayed_image: None,
         }
+    }
+
+    fn new_viewport(
+        image_item: &Entity<ImageItem>,
+        cx: &mut Context<Self>,
+    ) -> Entity<ImageViewport> {
+        let image_size = Self::image_size(image_item, cx);
+        cx.new(|cx| {
+            let mut viewport = ImageViewport::new(cx);
+            viewport.set_image_size(image_size, cx);
+            viewport
+        })
     }
 
     fn on_image_event(
@@ -301,60 +231,15 @@ impl ImageView {
             ImageItemEvent::MetadataUpdated
             | ImageItemEvent::FileHandleChanged
             | ImageItemEvent::Reloaded => {
-                self.image_size = self
-                    .image_item
-                    .read(cx)
-                    .image_metadata
-                    .map(|m| (m.width, m.height));
-                self.update_scroll_layout();
+                let image_size = Self::image_size(&self.image_item, cx);
+                self.viewport.update(cx, |viewport, cx| {
+                    viewport.set_image_size(image_size, cx);
+                });
                 cx.emit(ImageViewEvent::TitleChanged);
                 cx.notify();
             }
             ImageItemEvent::ReloadNeeded => {}
         }
-    }
-
-    fn zoom_in(&mut self, _: &ZoomIn, _window: &mut Window, cx: &mut Context<Self>) {
-        self.set_zoom(self.zoom_level * ZOOM_STEP, None, cx);
-    }
-
-    fn zoom_out(&mut self, _: &ZoomOut, _window: &mut Window, cx: &mut Context<Self>) {
-        self.set_zoom(self.zoom_level / ZOOM_STEP, None, cx);
-    }
-
-    fn reset_zoom(&mut self, _: &ResetZoom, _window: &mut Window, cx: &mut Context<Self>) {
-        self.set_zoom_centered(1.0, cx);
-    }
-
-    fn fit_to_view(&mut self, _: &FitToView, _window: &mut Window, cx: &mut Context<Self>) {
-        if let Some((bounds, image_size)) = self.container_bounds.zip(self.image_size) {
-            self.set_zoom_centered(ImageView::compute_fit_to_view_zoom(bounds, image_size), cx);
-        }
-    }
-
-    fn set_zoom_centered(&mut self, zoom_level: f32, cx: &mut Context<Self>) {
-        self.zoom_level = zoom_level;
-        self.update_scroll_layout();
-        self.scroll_handle.set_pan_offset(Point::default());
-        cx.notify();
-    }
-
-    fn compute_fit_to_view_zoom(container_bounds: Bounds<Pixels>, image_size: (u32, u32)) -> f32 {
-        let (image_width, image_height) = image_size;
-        let container_width: f32 = container_bounds.size.width.into();
-        let container_height: f32 = container_bounds.size.height.into();
-        let scale_x = container_width / image_width as f32;
-        let scale_y = container_height / image_height as f32;
-        scale_x.min(scale_y).min(1.0)
-    }
-
-    fn zoom_to_actual_size(
-        &mut self,
-        _: &ZoomToActualSize,
-        _window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.set_zoom_centered(1.0, cx);
     }
 
     fn reveal_in_file_manager(
@@ -367,272 +252,6 @@ impl ImageView {
             self.project
                 .update(cx, |project, cx| project.reveal_path(&path, cx));
         }
-    }
-
-    fn set_zoom(
-        &mut self,
-        new_zoom: f32,
-        zoom_center: Option<Point<Pixels>>,
-        cx: &mut Context<Self>,
-    ) {
-        let old_zoom = self.zoom_level;
-        self.zoom_level = new_zoom.clamp(MIN_ZOOM, MAX_ZOOM);
-        let mut pan_offset = self.scroll_handle.pan_offset();
-
-        if let Some((center, bounds)) = zoom_center.zip(self.container_bounds) {
-            let relative_center = point(
-                center.x - bounds.origin.x - bounds.size.width / 2.0,
-                center.y - bounds.origin.y - bounds.size.height / 2.0,
-            );
-
-            let mouse_offset_from_image = relative_center - pan_offset;
-
-            let zoom_ratio = self.zoom_level / old_zoom;
-
-            pan_offset += mouse_offset_from_image * (1.0 - zoom_ratio);
-        }
-
-        self.update_scroll_layout();
-        self.scroll_handle.set_pan_offset(pan_offset);
-        cx.notify();
-    }
-
-    fn handle_scroll_wheel(
-        &mut self,
-        event: &ScrollEvent,
-        _window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if event.modifiers.control || event.modifiers.platform {
-            let delta: f32 = match event.delta {
-                ScrollDelta::Pixels(pixels) => pixels.y.into(),
-                ScrollDelta::Lines(lines) => lines.y * SCROLL_LINE_MULTIPLIER,
-            };
-            let zoom_factor = if delta > 0.0 {
-                1.0 + delta.abs() * 0.01
-            } else {
-                1.0 / (1.0 + delta.abs() * 0.01)
-            };
-            self.set_zoom(self.zoom_level * zoom_factor, Some(event.position), cx);
-        } else {
-            let delta = match event.delta {
-                ScrollDelta::Pixels(pixels) => pixels,
-                ScrollDelta::Lines(lines) => lines.map(|d| px(d * SCROLL_LINE_MULTIPLIER)),
-            };
-            self.pan_by(delta);
-            cx.notify();
-        }
-    }
-
-    fn handle_mouse_down(
-        &mut self,
-        event: &MouseDownEvent,
-        _window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if (event.button == MouseButton::Left || event.button == MouseButton::Middle)
-            && self.can_pan()
-        {
-            self.last_mouse_position = Some(event.position);
-            cx.notify();
-        }
-    }
-
-    fn handle_mouse_up(
-        &mut self,
-        _event: &MouseUpEvent,
-        _window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.last_mouse_position = None;
-        cx.notify();
-    }
-
-    fn handle_mouse_move(
-        &mut self,
-        event: &MouseMoveEvent,
-        _window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if self.is_dragging() {
-            if let Some(last_pos) = self.last_mouse_position {
-                self.pan_by(event.position - last_pos);
-            }
-            self.last_mouse_position = Some(event.position);
-            cx.notify();
-        }
-    }
-
-    fn handle_pinch(&mut self, event: &PinchEvent, _window: &mut Window, cx: &mut Context<Self>) {
-        let zoom_factor = 1.0 + event.delta;
-        self.set_zoom(self.zoom_level * zoom_factor, Some(event.position), cx);
-    }
-}
-
-struct ImageContentElement {
-    image_view: Entity<ImageView>,
-}
-
-impl ImageContentElement {
-    fn new(image_view: Entity<ImageView>) -> Self {
-        Self { image_view }
-    }
-}
-
-impl Element for ImageContentElement {
-    type RequestLayoutState = ();
-    type PrepaintState = Option<(AnyElement, bool)>;
-
-    fn id(&self) -> Option<ElementId> {
-        None
-    }
-
-    fn source_location(&self) -> Option<&'static core::panic::Location<'static>> {
-        None
-    }
-
-    fn request_layout(
-        &mut self,
-        _id: Option<&GlobalElementId>,
-        _inspector_id: Option<&InspectorElementId>,
-        window: &mut Window,
-        cx: &mut App,
-    ) -> (LayoutId, Self::RequestLayoutState) {
-        (
-            window.request_layout(
-                Style {
-                    size: size(relative(1.).into(), relative(1.).into()),
-                    ..Default::default()
-                },
-                [],
-                cx,
-            ),
-            (),
-        )
-    }
-
-    fn prepaint(
-        &mut self,
-        _id: Option<&GlobalElementId>,
-        _inspector_id: Option<&InspectorElementId>,
-        bounds: Bounds<Pixels>,
-        _request_layout: &mut Self::RequestLayoutState,
-        window: &mut Window,
-        cx: &mut App,
-    ) -> Self::PrepaintState {
-        let image = self.image_view.read(cx).image_item.read(cx).image.clone();
-        let border_color = cx.theme().colors().border;
-
-        let (zoom_level, scaled_size, pan_offset, is_dragging) =
-            self.image_view.update(cx, |image_view, _cx| {
-                if image_view.container_bounds.is_none()
-                    && let Some(image_size) = image_view.image_size
-                {
-                    image_view.zoom_level = ImageView::compute_fit_to_view_zoom(bounds, image_size);
-                }
-                // The viewport may have been resized since the last frame.
-                image_view.container_bounds = Some(bounds);
-                image_view.update_scroll_layout();
-                (
-                    image_view.zoom_level,
-                    image_view.scaled_image_size(),
-                    image_view.scroll_handle.pan_offset(),
-                    image_view.is_dragging(),
-                )
-            });
-
-        let left = (bounds.size.width - scaled_size.width) / 2.0 + pan_offset.x;
-        let top = (bounds.size.height - scaled_size.height) / 2.0 + pan_offset.y;
-        let scaled_width = scaled_size.width;
-        let scaled_height = scaled_size.height;
-
-        let image_source = self.image_view.update(cx, |image_view, cx| {
-            if let Some(displayed_image) = image_view
-                .displayed_image
-                .as_ref()
-                .filter(|displayed| displayed.source_image.id() == image.id())
-            {
-                let render_image = displayed_image.render_image.clone();
-                if let Some(pending_image) = image_view.pending_image.take() {
-                    pending_image.release_asset(cx);
-                }
-                return ImageSource::Render(render_image);
-            }
-
-            let render_image = image.clone().use_render_image(window, cx);
-            image_view.update_displayed_image(&image, render_image, window, cx);
-            match image_view.displayed_image.as_ref() {
-                Some(displayed_image) if displayed_image.source_image.id() == image.id() => {
-                    ImageSource::Render(displayed_image.render_image.clone())
-                }
-                _ => ImageSource::Image(image.clone()),
-            }
-        });
-
-        let mut image_content = div()
-            .relative()
-            .size_full()
-            .child(
-                div()
-                    .absolute()
-                    .left(left)
-                    .top(top)
-                    .w(scaled_width)
-                    .h(scaled_height)
-                    .child(
-                        div()
-                            .size_full()
-                            .absolute()
-                            .top_0()
-                            .left_0()
-                            .child(div().size_full().bg(checkerboard(
-                                cx.theme().colors().panel_background,
-                                BASE_SQUARE_SIZE * zoom_level,
-                            )))
-                            .border_1()
-                            .border_color(border_color),
-                    )
-                    .child({
-                        img(image_source)
-                            .id(("image-viewer-image", self.image_view.entity_id()))
-                            .size_full()
-                    }),
-            )
-            .into_any_element();
-
-        image_content.prepaint_as_root(bounds.origin, bounds.size.into(), window, cx);
-        Some((image_content, is_dragging))
-    }
-
-    fn paint(
-        &mut self,
-        _id: Option<&GlobalElementId>,
-        _inspector_id: Option<&InspectorElementId>,
-        _bounds: Bounds<Pixels>,
-        _request_layout: &mut Self::RequestLayoutState,
-        prepaint: &mut Self::PrepaintState,
-        window: &mut Window,
-        cx: &mut App,
-    ) {
-        let Some((mut element, is_dragging)) = prepaint.take() else {
-            return;
-        };
-
-        if is_dragging {
-            let image_view = self.image_view.downgrade();
-            window.on_mouse_event(move |_event: &MouseUpEvent, phase, _window, cx| {
-                if phase == DispatchPhase::Bubble
-                    && let Some(entity) = image_view.upgrade()
-                {
-                    entity.update(cx, |this, cx| {
-                        this.last_mouse_position = None;
-                        cx.notify();
-                    });
-                }
-            });
-        }
-
-        element.paint(window, cx);
     }
 }
 
@@ -743,6 +362,21 @@ impl Item for ImageView {
         true
     }
 
+    fn act_as_type<'a>(
+        &'a self,
+        type_id: TypeId,
+        self_handle: &'a Entity<Self>,
+        _: &'a App,
+    ) -> Option<AnyEntity> {
+        if type_id == TypeId::of::<Self>() {
+            Some(self_handle.clone().into())
+        } else if type_id == TypeId::of::<ImageViewport>() {
+            Some(self.viewport.clone().into())
+        } else {
+            None
+        }
+    }
+
     fn clone_on_split(
         &self,
         _workspace_id: Option<WorkspaceId>,
@@ -754,11 +388,6 @@ impl Item for ImageView {
     {
         let image_item = self.image_item.clone();
         let project = self.project.clone();
-        let zoom_level = self.zoom_level;
-        // Not a clone of our handle: the split must scroll independently.
-        let scroll_handle =
-            ImageScrollHandle(Rc::new(RefCell::new(self.scroll_handle.0.borrow().clone())));
-        let image_size = self.image_size;
         let pending_image = self.pending_image.clone();
         let displayed_image = self.displayed_image.clone();
         Task::ready(Some(cx.new(|cx| {
@@ -769,15 +398,11 @@ impl Item for ImageView {
                 displayed_image.source_image.claim_asset(cx);
             }
             Self::register_callbacks(&image_item, &project, cx);
+            let viewport = Self::new_viewport(&image_item, cx);
             Self {
                 image_item,
                 project,
-                focus_handle: cx.focus_handle(),
-                zoom_level,
-                scroll_handle,
-                last_mouse_position: None,
-                container_bounds: None,
-                image_size,
+                viewport,
                 pending_image,
                 displayed_image,
             }
@@ -881,56 +506,25 @@ impl SerializableItem for ImageView {
 
 impl EventEmitter<()> for ImageView {}
 impl Focusable for ImageView {
-    fn focus_handle(&self, _cx: &App) -> FocusHandle {
-        self.focus_handle.clone()
+    fn focus_handle(&self, cx: &App) -> FocusHandle {
+        self.viewport.read(cx).focus_handle().clone()
     }
 }
 
 impl Render for ImageView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let image_view = cx.entity();
         div()
-            .track_focus(&self.focus_handle(cx))
-            .key_context("ImageViewer")
-            .on_action(cx.listener(Self::zoom_in))
-            .on_action(cx.listener(Self::zoom_out))
-            .on_action(cx.listener(Self::reset_zoom))
-            .on_action(cx.listener(Self::fit_to_view))
-            .on_action(cx.listener(Self::zoom_to_actual_size))
             .on_action(cx.listener(Self::reveal_in_file_manager))
             .size_full()
-            .relative()
-            .bg(cx.theme().colors().editor_background)
-            .child({
-                let container = div()
-                    .id("image-container")
-                    .size_full()
-                    .overflow_hidden()
-                    .cursor(if self.is_dragging() {
-                        gpui::CursorStyle::ClosedHand
-                    } else if self.can_pan() {
-                        gpui::CursorStyle::OpenHand
-                    } else {
-                        gpui::CursorStyle::Arrow
-                    })
-                    .on_scroll(cx.listener(Self::handle_scroll_wheel))
-                    .on_pinch(cx.listener(Self::handle_pinch))
-                    .on_mouse_down(MouseButton::Left, cx.listener(Self::handle_mouse_down))
-                    .on_mouse_down(MouseButton::Middle, cx.listener(Self::handle_mouse_down))
-                    .on_mouse_up(MouseButton::Left, cx.listener(Self::handle_mouse_up))
-                    .on_mouse_up(MouseButton::Middle, cx.listener(Self::handle_mouse_up))
-                    .on_mouse_move(cx.listener(Self::handle_mouse_move))
-                    .child(ImageContentElement::new(cx.entity()));
-
-                container
-            })
-            .custom_scrollbars(
-                Scrollbars::for_settings::<EditorSettingsScrollbarProxy>()
-                    .show_along(ScrollAxes::Both)
-                    .tracked_scroll_handle(&self.scroll_handle)
-                    .tracked_entity(cx.entity_id()),
+            .child(ImageViewport::render(
+                &self.viewport,
+                move |window, cx| {
+                    image_view.update(cx, |image_view, cx| image_view.image_source(window, cx))
+                },
                 window,
                 cx,
-            )
+            ))
     }
 }
 
@@ -965,7 +559,7 @@ impl ProjectItem for ImageView {
 }
 
 pub struct ImageViewToolbarControls {
-    image_view: Option<WeakEntity<ImageView>>,
+    viewport: Option<WeakEntity<ImageViewport>>,
     _subscription: Option<gpui::Subscription>,
     zoom_editor: Option<Entity<Editor>>,
     _zoom_subscription: Option<Subscription>,
@@ -974,18 +568,24 @@ pub struct ImageViewToolbarControls {
 impl ImageViewToolbarControls {
     pub fn new() -> Self {
         Self {
-            image_view: None,
+            viewport: None,
             _subscription: None,
             zoom_editor: None,
             _zoom_subscription: None,
         }
     }
 
+    fn viewport(&self) -> Option<Entity<ImageViewport>> {
+        self.viewport
+            .as_ref()
+            .and_then(|viewport| viewport.upgrade())
+    }
+
     fn start_editing_zoom(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(image_view) = self.image_view.as_ref().and_then(|v| v.upgrade()) else {
+        let Some(viewport) = self.viewport() else {
             return;
         };
-        let zoom_level = image_view.read(cx).zoom_level;
+        let zoom_level = viewport.read(cx).zoom_level();
         let zoom_percentage = (zoom_level * 100.0).round() as i32;
 
         let editor = cx.new(|cx| {
@@ -1050,9 +650,9 @@ impl ImageViewToolbarControls {
         self.zoom_editor = None;
 
         let new_zoom = (parsed as f32 / 100.0).clamp(MIN_ZOOM, MAX_ZOOM);
-        if let Some(image_view) = self.image_view.as_ref().and_then(|v| v.upgrade()) {
-            image_view.update(cx, |this, cx| {
-                this.set_zoom(new_zoom, None, cx);
+        if let Some(viewport) = self.viewport() {
+            viewport.update(cx, |viewport, cx| {
+                viewport.set_zoom(new_zoom, None, cx);
             });
         }
 
@@ -1068,7 +668,7 @@ impl ImageViewToolbarControls {
 
 impl Render for ImageViewToolbarControls {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let Some(image_view) = self.image_view.as_ref().and_then(|v| v.upgrade()) else {
+        let Some(viewport) = self.viewport() else {
             return div().into_any_element();
         };
 
@@ -1079,9 +679,9 @@ impl Render for ImageViewToolbarControls {
                     .icon_size(IconSize::Small)
                     .tooltip(|_window, cx| Tooltip::for_action("Zoom Out", &ZoomOut, cx))
                     .on_click({
-                        let image_view = image_view.downgrade();
+                        let viewport = viewport.downgrade();
                         move |_, window, cx| {
-                            if let Some(view) = image_view.upgrade() {
+                            if let Some(view) = viewport.upgrade() {
                                 view.update(cx, |this, cx| {
                                     this.zoom_out(&ZoomOut, window, cx);
                                 });
@@ -1126,7 +726,7 @@ impl Render for ImageViewToolbarControls {
                     }))
                     .into_any_element()
             } else {
-                let zoom_level = image_view.read(cx).zoom_level;
+                let zoom_level = viewport.read(cx).zoom_level();
                 let zoom_percentage = format!("{}%", (zoom_level * 100.0).round() as i32);
                 h_flex()
                     .px_1()
@@ -1140,9 +740,9 @@ impl Render for ImageViewToolbarControls {
                         this.start_editing_zoom(window, cx);
                     }))
                     .on_mouse_down(MouseButton::Right, {
-                        let image_view = image_view.downgrade();
+                        let viewport = viewport.downgrade();
                         move |_, window, cx| {
-                            if let Some(view) = image_view.upgrade() {
+                            if let Some(view) = viewport.upgrade() {
                                 view.update(cx, |this, cx| {
                                     this.reset_zoom(&ResetZoom, window, cx);
                                 });
@@ -1156,9 +756,9 @@ impl Render for ImageViewToolbarControls {
                     .icon_size(IconSize::Small)
                     .tooltip(|_, cx| Tooltip::for_action("Zoom In", &ZoomIn, cx))
                     .on_click({
-                        let image_view = image_view.downgrade();
+                        let viewport = viewport.downgrade();
                         move |_, window, cx| {
-                            if let Some(view) = image_view.upgrade() {
+                            if let Some(view) = viewport.upgrade() {
                                 view.update(cx, |this, cx| {
                                     this.zoom_in(&ZoomIn, window, cx);
                                 });
@@ -1171,9 +771,9 @@ impl Render for ImageViewToolbarControls {
                     .icon_size(IconSize::Small)
                     .tooltip(|_window, cx| Tooltip::for_action("Fit to View", &FitToView, cx))
                     .on_click({
-                        let image_view = image_view.downgrade();
+                        let viewport = viewport.downgrade();
                         move |_, window, cx| {
-                            if let Some(view) = image_view.upgrade() {
+                            if let Some(view) = viewport.upgrade() {
                                 view.update(cx, |this, cx| {
                                     this.fit_to_view(&FitToView, window, cx);
                                 });
@@ -1194,16 +794,16 @@ impl ToolbarItemView for ImageViewToolbarControls {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) -> ToolbarItemLocation {
-        self.image_view = None;
+        self.viewport = None;
         self._subscription = None;
         self.zoom_editor = None;
         self._zoom_subscription = None;
 
-        if let Some(item) = active_pane_item.and_then(|i| i.downcast::<ImageView>()) {
-            self._subscription = Some(cx.observe(&item, |_, _, cx| {
+        if let Some(viewport) = active_pane_item.and_then(|item| item.act_as::<ImageViewport>(cx)) {
+            self._subscription = Some(cx.observe(&viewport, |_, _, cx| {
                 cx.notify();
             }));
-            self.image_view = Some(item.downgrade());
+            self.viewport = Some(viewport.downgrade());
             cx.notify();
             return ToolbarItemLocation::PrimaryRight;
         }
@@ -1221,7 +821,7 @@ pub fn init(cx: &mut App) {
 mod tests {
     use super::*;
     use fs::{FakeFs, Fs as _};
-    use gpui::{TestAppContext, VisualTestContext};
+    use gpui::{TestAppContext, VisualTestContext, point};
     use settings::SettingsStore;
     use util::rel_path::rel_path;
 
@@ -1710,103 +1310,20 @@ mod tests {
         });
     }
 
-    async fn image_view_with_layout(
-        image_size: (u32, u32),
-        viewport_size: Size<Pixels>,
-        cx: &mut TestAppContext,
-    ) -> (Entity<ImageView>, &mut VisualTestContext) {
+    #[gpui::test]
+    async fn test_toolbar_finds_viewport_of_image_view(cx: &mut TestAppContext) {
         init_test(cx);
         let (project, image_item) = open_test_image(cx).await;
         let (image_view, cx) = cx
             .add_window_view(|window, cx| ImageView::new(image_item.clone(), project, window, cx));
-        image_view.update(cx, |image_view, _cx| {
-            image_view.image_size = Some(image_size);
-            image_view.container_bounds = Some(Bounds::new(Point::default(), viewport_size));
-            image_view.zoom_level = 1.0;
-            image_view.update_scroll_layout();
+
+        cx.update(|_window, cx| {
+            let item: Box<dyn ItemHandle> = Box::new(image_view.clone());
+            assert_eq!(
+                item.act_as::<ImageViewport>(cx),
+                Some(image_view.read(cx).viewport().clone())
+            );
         });
-        (image_view, cx)
-    }
-
-    fn pan_offset(image_view: &Entity<ImageView>, cx: &VisualTestContext) -> Point<Pixels> {
-        cx.read(|cx| image_view.read(cx).scroll_handle.pan_offset())
-    }
-
-    #[gpui::test]
-    async fn test_image_that_fits_cannot_be_panned(cx: &mut TestAppContext) {
-        let (image_view, cx) =
-            image_view_with_layout((100, 50), size(px(400.), px(300.)), cx).await;
-
-        image_view.update(cx, |image_view, _cx| {
-            assert!(!image_view.can_pan());
-            image_view.pan_by(point(px(50.), px(-50.)));
-        });
-        assert_eq!(pan_offset(&image_view, cx), Point::default());
-    }
-
-    #[gpui::test]
-    async fn test_pan_stops_at_image_edges_per_axis(cx: &mut TestAppContext) {
-        let (image_view, cx) =
-            image_view_with_layout((1000, 200), size(px(400.), px(300.)), cx).await;
-
-        image_view.update(cx, |image_view, _cx| {
-            assert!(image_view.can_pan());
-            image_view.pan_by(point(px(1000.), px(100.)));
-        });
-        assert_eq!(
-            pan_offset(&image_view, cx),
-            point(px(300.), px(0.)),
-            "the left image edge should stop at the viewport edge, the fitting axis stays centered"
-        );
-        let scroll_offset = cx.read(|cx| image_view.read(cx).scroll_handle.offset());
-        assert_eq!(scroll_offset, point(px(0.), px(0.)));
-
-        image_view.update(cx, |image_view, _cx| {
-            image_view.pan_by(point(px(-5000.), px(0.)));
-        });
-        assert_eq!(pan_offset(&image_view, cx), point(px(-300.), px(0.)));
-        let scroll_offset = cx.read(|cx| image_view.read(cx).scroll_handle.offset());
-        assert_eq!(scroll_offset, point(px(-600.), px(0.)));
-    }
-
-    #[gpui::test]
-    async fn test_scrollbar_offset_moves_image_within_bounds(cx: &mut TestAppContext) {
-        let (image_view, cx) =
-            image_view_with_layout((1000, 1000), size(px(400.), px(400.)), cx).await;
-
-        cx.read(|cx| {
-            let scroll_handle = &image_view.read(cx).scroll_handle;
-            assert_eq!(scroll_handle.max_offset(), point(px(600.), px(600.)));
-            scroll_handle.set_offset(point(px(-150.), px(-900.)));
-        });
-        assert_eq!(pan_offset(&image_view, cx), point(px(150.), px(-300.)));
-    }
-
-    #[gpui::test]
-    async fn test_zooming_out_recenters_image(cx: &mut TestAppContext) {
-        let (image_view, cx) =
-            image_view_with_layout((1000, 1000), size(px(400.), px(400.)), cx).await;
-
-        image_view.update(cx, |image_view, cx| {
-            image_view.pan_by(point(px(300.), px(300.)));
-            image_view.set_zoom(0.3, None, cx);
-            assert!(!image_view.can_pan());
-        });
-        assert_eq!(pan_offset(&image_view, cx), Point::default());
-    }
-
-    #[gpui::test]
-    async fn test_resizing_viewport_reconstrains_pan(cx: &mut TestAppContext) {
-        let (image_view, cx) =
-            image_view_with_layout((1000, 1000), size(px(400.), px(400.)), cx).await;
-
-        image_view.update(cx, |image_view, _cx| {
-            image_view.pan_by(point(px(300.), px(0.)));
-            image_view.container_bounds =
-                Some(Bounds::new(Point::default(), size(px(800.), px(400.))));
-            image_view.update_scroll_layout();
-        });
-        assert_eq!(pan_offset(&image_view, cx), point(px(100.), px(0.)));
     }
 }
 

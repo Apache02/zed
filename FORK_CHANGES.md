@@ -108,6 +108,13 @@ update this file in the same branch. The exact commits are in `git log upstream-
   Along an axis on which it fits, it stays centered, also after zooming out or resizing.
 - Scrollbars appear along those axes and follow the editor's `scrollbar.show` setting.
 - The hand cursor is shown only when there is somewhere to drag.
+- The rendered SVG (Rendered and Split modes, and the SVG preview tab) zooms and scrolls
+  the same way, with the same toolbar controls, keys and checkerboard background. After a
+  zoom it is rendered again at that zoom, so it stays sharp; the bitmap is capped at 8192
+  pixels on its longest side. Addresses
+  [zed-industries/zed#54802](https://github.com/zed-industries/zed/issues/54802).
+  - The zoom and scroll handling is shared: `ImageViewport` in the `image_viewer` crate.
+    Items return it from `act_as_type`, which is how the toolbar finds it.
 
 ## Project panel
 
