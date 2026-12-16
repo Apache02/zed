@@ -131,6 +131,7 @@ update this file in the same branch. The exact commits are in `git log upstream-
 
 - Own `README.md`.
 - Removed from `AGENTS.md` the rule that made agents add a notice to `README.md`.
+- A Claude Code skill, `.claude/skills/sync-upstream`, for merging upstream into the fork.
 - Nightly Linux build published as the `latest` and `prev` releases
   (`.github/workflows/build_personal.yml`), installed with `script/install-fork`.
 - `script/install-fork` makes the desktop entry use the `zed` icon of the system icon theme.
