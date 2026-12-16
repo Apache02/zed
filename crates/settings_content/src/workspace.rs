@@ -1003,7 +1003,9 @@ pub enum ProjectPanelNavigationMode {
     /// cursor; a double click or Enter opens a file or expands or collapses a
     /// folder; a click on a folder's chevron expands or collapses it. Left
     /// collapses a folder or moves to the parent folder; right expands a
-    /// folder or moves into it.
+    /// folder or moves into it. Collapsing a folder collapses all folders
+    /// inside it. The cursor doesn't follow the active tab, so
+    /// `auto_reveal_entries` has no effect.
     Alternative,
 }
 

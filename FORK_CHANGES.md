@@ -126,6 +126,10 @@ update this file in the same branch. The exact commits are in `git log upstream-
 - Alternative navigation mode: `"project_panel": { "navigation_mode": "alternative" }`.
   No preview tabs; a click only moves the cursor, a double click or Enter opens;
   left and right collapse, expand and move through folders.
+  - The cursor is drawn like a marked entry, also when the panel isn't focused. The active tab
+    neither moves it nor is highlighted, so `auto_reveal_entries` has no effect.
+  - Collapsing a folder collapses all folders inside it, as asked for in
+    [zed-industries/zed#56369](https://github.com/zed-industries/zed/discussions/56369).
 
 ## Repository
 
