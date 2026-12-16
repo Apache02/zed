@@ -11621,12 +11621,8 @@ async fn test_alternative_navigation_mouse(cx: &mut gpui::TestAppContext) {
     click_project_entry(&panel, "root/dir1", Modifiers::none(), cx);
     assert_eq!(
         visible_entries_as_strings(&panel, 0..10, cx),
-        &[
-            "v root",
-            "    > dir1  <== selected",
-            "      file1.txt  <== marked",
-        ],
-        "a click on a folder only moves the cursor; the open file stays marked"
+        &["v root", "    > dir1  <== selected", "      file1.txt",],
+        "a click on a folder only moves the cursor; the open file isn't marked"
     );
 
     double_click_project_entry(&panel, "root/dir1", cx);
@@ -11636,7 +11632,7 @@ async fn test_alternative_navigation_mouse(cx: &mut gpui::TestAppContext) {
             "v root",
             "    v dir1  <== selected",
             "          file2.txt",
-            "      file1.txt  <== marked",
+            "      file1.txt",
         ],
         "a double click on a folder expands it"
     );
@@ -11650,12 +11646,260 @@ async fn test_alternative_navigation_mouse(cx: &mut gpui::TestAppContext) {
     cx.run_until_parked();
     assert_eq!(
         visible_entries_as_strings(&panel, 0..10, cx),
+        &["v root", "    > dir1  <== selected", "      file1.txt",],
+        "a click on a folder's chevron collapses it"
+    );
+}
+
+#[gpui::test]
+async fn test_alternative_navigation_cursor_ignores_active_tab(cx: &mut gpui::TestAppContext) {
+    init_test_with_editor(cx);
+    set_alternative_navigation(cx);
+    cx.update(|cx| {
+        cx.update_global::<SettingsStore, _>(|store, cx| {
+            store.update_user_settings(cx, |settings| {
+                settings
+                    .project_panel
+                    .get_or_insert_default()
+                    .auto_reveal_entries = Some(true);
+            });
+        });
+    });
+
+    let fs = FakeFs::new(cx.executor());
+    fs.insert_tree(
+        path!("/root"),
+        json!({
+            "dir1": { "file2.txt": "content of file2" },
+            "file1.txt": "content of file1",
+            "file3.txt": "content of file3",
+        }),
+    )
+    .await;
+    let project = Project::test(fs.clone(), [path!("/root").as_ref()], cx).await;
+    let (window, panel) = create_drag_test_panel(&project, cx);
+    let cx = &mut VisualTestContext::from_window(window, cx);
+    let workspace = panel
+        .read_with(cx, |panel, _| panel.workspace.upgrade())
+        .expect("workspace is alive");
+
+    click_project_entry(&panel, "root/file1.txt", Modifiers::none(), cx);
+    workspace
+        .update_in(cx, |workspace, window, cx| {
+            workspace.open_abs_path(
+                PathBuf::from(path!("/root/dir1/file2.txt")),
+                OpenOptions::default(),
+                window,
+                cx,
+            )
+        })
+        .await
+        .expect("file2.txt opens");
+    cx.run_until_parked();
+    assert_eq!(
+        active_tab(&workspace, cx).map(|(title, _)| title),
+        Some("file2.txt".to_string())
+    );
+    assert_eq!(
+        visible_entries_as_strings(&panel, 0..10, cx),
         &[
             "v root",
-            "    > dir1  <== selected",
-            "      file1.txt  <== marked",
+            "    > dir1",
+            "      file1.txt  <== selected",
+            "      file3.txt",
         ],
-        "a click on a folder's chevron collapses it"
+        "activating a tab neither moves the cursor nor expands folders"
+    );
+
+    click_project_entry(
+        &panel,
+        "root/file3.txt",
+        cx.read(Modifiers::secondary_key),
+        cx,
+    );
+    let pane = workspace.read_with(cx, |workspace, _| workspace.active_pane().clone());
+    pane.update_in(cx, |pane, window, cx| {
+        pane.close_active_item(&Default::default(), window, cx)
+    })
+    .await
+    .expect("the tab closes");
+    cx.run_until_parked();
+    assert_eq!(active_tab(&workspace, cx), None);
+    assert_eq!(
+        visible_entries_as_strings(&panel, 0..10, cx),
+        &[
+            "v root",
+            "    > dir1",
+            "      file1.txt  <== marked",
+            "      file3.txt  <== selected  <== marked",
+        ],
+        "closing the last tab keeps the multi-selection"
+    );
+
+    let file2_id = find_project_entry(&panel, "root/dir1/file2.txt", cx).expect("file2.txt exists");
+    project.update(cx, |_, cx| {
+        cx.emit(project::Event::RevealInProjectPanel(file2_id))
+    });
+    cx.run_until_parked();
+    assert_eq!(
+        visible_entries_as_strings(&panel, 0..10, cx),
+        &[
+            "v root",
+            "    v dir1",
+            "          file2.txt  <== selected",
+            "      file1.txt",
+            "      file3.txt",
+        ],
+        "revealing a file explicitly moves the cursor to it"
+    );
+}
+
+#[gpui::test]
+async fn test_alternative_navigation_collapses_recursively(cx: &mut gpui::TestAppContext) {
+    init_test_with_editor(cx);
+    set_alternative_navigation(cx);
+
+    let fs = FakeFs::new(cx.executor());
+    fs.insert_tree(
+        path!("/root"),
+        json!({
+            "outer": {
+                "middle": {
+                    "inner": { "file1.txt": "" },
+                    "file2.txt": "",
+                },
+                "file3.txt": "",
+            },
+        }),
+    )
+    .await;
+    let project = Project::test(fs.clone(), [path!("/root").as_ref()], cx).await;
+    let (window, panel) = create_drag_test_panel(&project, cx);
+    let cx = &mut VisualTestContext::from_window(window, cx);
+
+    let collapsed = &["v root", "    > outer  <== selected"];
+    let expanded_once = &[
+        "v root",
+        "    v outer  <== selected",
+        "        > middle",
+        "          file3.txt",
+    ];
+
+    for collapse in [
+        CollapseWith::Left,
+        CollapseWith::Enter,
+        CollapseWith::DoubleClick,
+        CollapseWith::Chevron,
+    ] {
+        select_path(&panel, "root/outer", cx);
+        panel.update_in(cx, |panel, window, cx| {
+            panel.focus_handle(cx).focus(window, cx)
+        });
+        cx.dispatch_action(ExpandSelectedEntryAndChildren);
+        cx.run_until_parked();
+        assert_eq!(
+            visible_entries_as_strings(&panel, 0..10, cx),
+            &[
+                "v root",
+                "    v outer  <== selected",
+                "        v middle",
+                "            v inner",
+                "                  file1.txt",
+                "              file2.txt",
+                "          file3.txt",
+            ],
+            "{collapse:?}"
+        );
+
+        match collapse {
+            CollapseWith::Left => cx.dispatch_action(CollapseSelectedEntry),
+            CollapseWith::Enter => cx.dispatch_action(OpenPermanent),
+            CollapseWith::DoubleClick => double_click_project_entry(&panel, "root/outer", cx),
+            CollapseWith::Chevron => {
+                cx.update(|window, cx| window.draw(cx).clear(cx));
+                let position = cx
+                    .debug_bounds("project_panel_chevron_outer")
+                    .expect("folder chevron is rendered")
+                    .center();
+                cx.simulate_click(position, Modifiers::none());
+            }
+        }
+        cx.run_until_parked();
+        assert_eq!(
+            visible_entries_as_strings(&panel, 0..10, cx),
+            collapsed,
+            "{collapse:?}"
+        );
+
+        cx.dispatch_action(ExpandSelectedEntry);
+        cx.run_until_parked();
+        assert_eq!(
+            visible_entries_as_strings(&panel, 0..10, cx),
+            expanded_once,
+            "nested folders stay collapsed after {collapse:?}"
+        );
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+enum CollapseWith {
+    Left,
+    Enter,
+    DoubleClick,
+    Chevron,
+}
+
+#[gpui::test]
+async fn test_alternative_navigation_collapse_refolds_directories(cx: &mut gpui::TestAppContext) {
+    init_test_with_editor(cx);
+    set_alternative_navigation(cx);
+    cx.update(|cx| {
+        cx.update_global::<SettingsStore, _>(|store, cx| {
+            store.update_user_settings(cx, |settings| {
+                settings
+                    .project_panel
+                    .get_or_insert_default()
+                    .auto_fold_dirs = Some(true);
+            });
+        });
+    });
+
+    let fs = FakeFs::new(cx.executor());
+    fs.insert_tree(
+        path!("/root"),
+        json!({ "outer": { "middle": { "inner": { "file1.txt": "" } } } }),
+    )
+    .await;
+    let project = Project::test(fs.clone(), [path!("/root").as_ref()], cx).await;
+    let (window, panel) = create_drag_test_panel(&project, cx);
+    let cx = &mut VisualTestContext::from_window(window, cx);
+
+    select_path(&panel, "root/outer/middle/inner", cx);
+    panel.update_in(cx, |panel, window, cx| {
+        panel.focus_handle(cx).focus(window, cx)
+    });
+    cx.dispatch_action(UnfoldDirectory);
+    cx.run_until_parked();
+    select_path(&panel, "root/outer", cx);
+    cx.dispatch_action(ExpandSelectedEntryAndChildren);
+    cx.run_until_parked();
+    assert_eq!(
+        visible_entries_as_strings(&panel, 0..10, cx),
+        &[
+            "v root",
+            "    v outer  <== selected",
+            "        v middle",
+            "            v inner",
+            "                  file1.txt",
+        ],
+    );
+
+    cx.dispatch_action(CollapseSelectedEntry);
+    cx.run_until_parked();
+    assert_eq!(
+        visible_entries_as_strings(&panel, 0..10, cx),
+        &["v root", "    > outer/middle/inner  <== selected"],
+        "the cursor stays on the row the collapsed folder was folded into"
     );
 }
 
@@ -11713,11 +11957,25 @@ async fn test_alternative_navigation_multi_selection(cx: &mut gpui::TestAppConte
         visible_entries_as_strings(&panel, 0..10, cx),
         &[
             "v root",
-            "      file1.txt  <== marked",
+            "      file1.txt",
             "      file2.txt  <== selected",
             "      file3.txt",
         ],
-        "moving the cursor ends the multi-selection and marks the open file again"
+        "moving the cursor ends the multi-selection"
+    );
+
+    let secondary = cx.read(Modifiers::secondary_key);
+    click_project_entry(&panel, "root/file3.txt", secondary, cx);
+    click_project_entry(&panel, "root/file3.txt", secondary, cx);
+    assert_eq!(
+        visible_entries_as_strings(&panel, 0..10, cx),
+        &[
+            "v root",
+            "      file1.txt",
+            "      file2.txt  <== selected  <== marked",
+            "      file3.txt",
+        ],
+        "unmarking an entry moves the cursor to one that is still marked"
     );
 }
 

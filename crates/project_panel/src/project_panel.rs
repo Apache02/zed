@@ -756,6 +756,8 @@ impl ProjectPanel {
                 &project,
                 window,
                 |this, project, event, window, cx| match event {
+                    // With alternative navigation the cursor is independent of the active tab.
+                    project::Event::ActiveEntryChanged(_) if Self::alternative_navigation(cx) => {}
                     project::Event::ActiveEntryChanged(Some(entry_id)) => {
                         if ProjectPanelSettings::get_global(cx).auto_reveal_entries {
                             this.reveal_entry(project.clone(), *entry_id, true, window, cx)
@@ -997,10 +999,9 @@ impl ProjectPanel {
 
                             if let Some(project_panel) = project_panel.upgrade() {
                                 // Always select and mark the entry, regardless of whether it is opened or not.
-                                project_panel.update(cx, |project_panel, _| {
+                                project_panel.update(cx, |project_panel, cx| {
                                     let entry = SelectedEntry { worktree_id, entry_id };
-                                    project_panel.marked_entries.clear();
-                                    project_panel.marked_entries.push(entry);
+                                    project_panel.mark_single_entry(entry, cx);
                                     project_panel.selection = Some(entry);
                                 });
                                 if !focus_opened_item {
@@ -1608,7 +1609,12 @@ impl ProjectPanel {
             let entry_id = entry.id;
             match expanded_dir_ids.binary_search(&entry_id) {
                 Ok(ix) if entry.is_dir() => {
-                    expanded_dir_ids.remove(ix);
+                    let entry_id = if Self::alternative_navigation(cx) {
+                        self.collapse_recursively(worktree_id, entry_id, cx)
+                    } else {
+                        expanded_dir_ids.remove(ix);
+                        entry_id
+                    };
                     self.selection = Some(SelectedEntry {
                         worktree_id,
                         entry_id,
@@ -1820,17 +1826,24 @@ impl ProjectPanel {
         if let Some(worktree_id) = self.project.read(cx).worktree_id_for_entry(entry_id, cx)
             && let Some(expanded_dir_ids) = self.state.expanded_dir_ids.get_mut(&worktree_id)
         {
-            self.project.update(cx, |project, cx| {
-                match expanded_dir_ids.binary_search(&entry_id) {
-                    Ok(ix) => {
-                        expanded_dir_ids.remove(ix);
+            let entry_id = if Self::alternative_navigation(cx)
+                && expanded_dir_ids.binary_search(&entry_id).is_ok()
+            {
+                self.collapse_recursively(worktree_id, entry_id, cx)
+            } else {
+                self.project.update(cx, |project, cx| {
+                    match expanded_dir_ids.binary_search(&entry_id) {
+                        Ok(ix) => {
+                            expanded_dir_ids.remove(ix);
+                        }
+                        Err(ix) => {
+                            project.expand_entry(worktree_id, entry_id, cx);
+                            expanded_dir_ids.insert(ix, entry_id);
+                        }
                     }
-                    Err(ix) => {
-                        project.expand_entry(worktree_id, entry_id, cx);
-                        expanded_dir_ids.insert(ix, entry_id);
-                    }
-                }
-            });
+                });
+                entry_id
+            };
             self.update_visible_entries(Some((worktree_id, entry_id)), false, false, window, cx);
             window.focus(&self.focus_handle, cx);
             cx.notify();
@@ -1930,6 +1943,43 @@ impl ProjectPanel {
                 }
             }
         });
+    }
+
+    // Returns the entry that stands for the collapsed directory in the tree. It
+    // differs from the directory itself when collapsing folds it back into one
+    // row with its only child, because such a row belongs to the innermost
+    // directory.
+    fn collapse_recursively(
+        &mut self,
+        worktree_id: WorktreeId,
+        entry_id: ProjectEntryId,
+        cx: &mut Context<Self>,
+    ) -> ProjectEntryId {
+        self.collapse_all_for_entry(worktree_id, entry_id, cx);
+
+        if !ProjectPanelSettings::get_global(cx).auto_fold_dirs {
+            return entry_id;
+        }
+        let Some(worktree) = self.project.read(cx).worktree_for_id(worktree_id, cx) else {
+            return entry_id;
+        };
+        let worktree = worktree.read(cx);
+        let Some(mut entry) = worktree.entry_for_id(entry_id) else {
+            return entry_id;
+        };
+        if worktree
+            .root_entry()
+            .is_some_and(|root| root.id == entry_id)
+        {
+            return entry_id;
+        }
+        loop {
+            let mut children = worktree.child_entries(&entry.path);
+            match (children.next(), children.next()) {
+                (Some(child), None) if child.is_dir() => entry = child,
+                _ => return entry.id,
+            }
+        }
     }
 
     fn select_previous(&mut self, _: &SelectPrevious, window: &mut Window, cx: &mut Context<Self>) {
@@ -2486,31 +2536,28 @@ impl ProjectPanel {
             == ProjectPanelNavigationMode::Alternative
     }
 
-    // With alternative navigation the cursor (the selection) moves without
-    // opening anything, so the marked background is left to show the file open
-    // in the active tab, unless several entries were marked on purpose.
-    fn mark_only_active_entry(&mut self, cx: &App) {
+    // With alternative navigation the cursor (the selection) is drawn like a
+    // marked entry, and only a multi-selection marks entries.
+    fn is_shown_as_marked(&self, entry: SelectedEntry, cx: &App) -> bool {
+        self.marked_entries.contains(&entry)
+            || (Self::alternative_navigation(cx) && self.selection == Some(entry))
+    }
+
+    fn mark_single_entry(&mut self, entry: SelectedEntry, cx: &App) {
         self.marked_entries.clear();
-        let project = self.project.read(cx);
-        if let Some(entry_id) = project.active_entry()
-            && let Some(worktree) = project.worktree_for_entry(entry_id, cx)
-        {
-            self.marked_entries.push(SelectedEntry {
-                worktree_id: worktree.read(cx).id(),
-                entry_id,
-            });
+        if !Self::alternative_navigation(cx) {
+            self.marked_entries.push(entry);
         }
     }
 
     fn select_entry_on_click(&mut self, selection: SelectedEntry, cx: &mut Context<Self>) {
         self.selection = Some(selection);
-        self.mark_only_active_entry(cx);
+        self.marked_entries.clear();
         cx.notify();
     }
 
     // A ctrl-click starts a multi-selection from the cursor, so that clicking
-    // the first file and ctrl-clicking the second marks exactly those two,
-    // not the file open in the active tab as well.
+    // the first file and ctrl-clicking the second marks exactly those two.
     fn toggle_mark_on_click(&mut self, clicked: SelectedEntry, cx: &mut Context<Self>) {
         let cursor = self.selection;
         self.selection = Some(clicked);
@@ -2528,6 +2575,13 @@ impl ProjectPanel {
         }
         if let Some(position) = self.marked_entries.iter().position(|e| *e == clicked) {
             self.marked_entries.remove(position);
+            // The cursor looks like a marked entry, so it can't stay on an
+            // entry that was just unmarked while others are still marked.
+            if Self::alternative_navigation(cx)
+                && let Some(last_marked) = self.marked_entries.last()
+            {
+                self.selection = Some(*last_marked);
+            }
         } else {
             self.marked_entries.push(clicked);
         }
@@ -2543,9 +2597,9 @@ impl ProjectPanel {
             if Self::alternative_navigation(cx)
                 && !window.modifiers().shift
                 && this.state.edit_state.is_none()
-                && this.marked_entries.len() > 1
+                && !this.marked_entries.is_empty()
             {
-                this.mark_only_active_entry(cx);
+                this.marked_entries.clear();
                 cx.notify();
             }
         }
@@ -6267,7 +6321,7 @@ impl ProjectPanel {
             entry_id,
         };
 
-        let is_marked = self.marked_entries.contains(&selection);
+        let is_marked = self.is_shown_as_marked(selection, cx);
         let is_active = self
             .selection
             .is_some_and(|selection| selection.entry_id == entry_id);
@@ -6329,6 +6383,7 @@ impl ProjectPanel {
         let border_color = if show_focused_border {
             match validation_color_and_message {
                 Some((color, _)) => color,
+                None if alternative_navigation => bg_color,
                 None => item_colors.focused,
             }
         } else {
@@ -6338,6 +6393,7 @@ impl ProjectPanel {
         let border_hover_color = if show_focused_border {
             match validation_color_and_message {
                 Some((color, _)) => color,
+                None if alternative_navigation => bg_hover_color,
                 None => item_colors.focused,
             }
         } else {
@@ -6528,8 +6584,8 @@ impl ProjectPanel {
                             let drag_state = event.drag(cx);
 
                             if drag_state.items().count() == 1 {
-                                this.marked_entries.clear();
-                                this.marked_entries.push(drag_state.active_selection);
+                                let dragged_entry = drag_state.active_selection;
+                                this.mark_single_entry(dragged_entry, cx);
                             }
 
                             let Some((entry_id, highlight_entry_id)) = maybe!({
@@ -6923,6 +6979,7 @@ impl ProjectPanel {
                                         }
                                         this.mouse_down = false;
                                         cx.stop_propagation();
+                                        this.marked_entries.clear();
                                         if event.modifiers().alt {
                                             this.toggle_expand_all(entry_id, window, cx);
                                         } else {
@@ -7375,8 +7432,11 @@ impl ProjectPanel {
         let reserves_chevron_slot =
             chevron.is_none() && folder_indicator.shows_chevron() && folder_indicator.shows_icon();
 
-        let filename_text_color =
-            entry_git_aware_label_color(git_status, entry.is_ignored, is_marked);
+        let filename_text_color = entry_git_aware_label_color(
+            git_status,
+            entry.is_ignored,
+            self.is_shown_as_marked(selection, cx),
+        );
 
         let is_cut = self
             .clipboard
@@ -7459,11 +7519,13 @@ impl ProjectPanel {
                 worktree_id,
                 entry_id,
             });
-            self.marked_entries.clear();
-            self.marked_entries.push(SelectedEntry {
-                worktree_id,
-                entry_id,
-            });
+            self.mark_single_entry(
+                SelectedEntry {
+                    worktree_id,
+                    entry_id,
+                },
+                cx,
+            );
             self.autoscroll(cx);
             cx.notify();
             return Ok(());
@@ -7480,11 +7542,13 @@ impl ProjectPanel {
 
         self.expand_entry(worktree_id, entry_id, cx);
         self.update_visible_entries(Some((worktree_id, entry_id)), false, true, window, cx);
-        self.marked_entries.clear();
-        self.marked_entries.push(SelectedEntry {
-            worktree_id,
-            entry_id,
-        });
+        self.mark_single_entry(
+            SelectedEntry {
+                worktree_id,
+                entry_id,
+            },
+            cx,
+        );
         cx.notify();
         Ok(())
     }
@@ -8008,6 +8072,9 @@ impl Render for ProjectPanel {
                                                     return;
                                                 };
 
+                                                if Self::alternative_navigation(cx) {
+                                                    this.marked_entries.clear();
+                                                }
                                                 this.collapse_entry(
                                                     target_entry.clone(),
                                                     worktree,

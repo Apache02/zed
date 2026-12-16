@@ -907,7 +907,9 @@
     // preview tabs: a click only moves the cursor, a double click or Enter opens
     // a file or expands or collapses a folder, a click on a folder's chevron
     // expands or collapses it, left collapses a folder or moves to the parent
-    // folder, and right expands a folder or moves into it.
+    // folder, and right expands a folder or moves into it. Collapsing a folder
+    // collapses all folders inside it. The cursor doesn't follow the active tab,
+    // so "auto_reveal_entries" has no effect.
     "navigation_mode": "default",
     // Whether to show file icons in the project panel.
     "file_icons": true,
