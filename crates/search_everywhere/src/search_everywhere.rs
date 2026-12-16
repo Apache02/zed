@@ -662,7 +662,7 @@ async fn match_symbols(
     symbols: Vec<Symbol>,
     query: &str,
     limit: usize,
-    cancel_flag: &AtomicBool,
+    cancel_flag: &Arc<AtomicBool>,
     executor: gpui::BackgroundExecutor,
 ) -> Vec<SearchMatch> {
     if symbols.is_empty() {
@@ -677,11 +677,11 @@ async fn match_symbols(
         .map(|(id, symbol)| StringMatchCandidate::new(id, symbol.label.filter_text()))
         .collect();
     fuzzy_nucleo::match_strings_async(
-        &candidates,
+        Arc::new(candidates),
         query,
         StringMatchOptions {
             max_results: max_results(limit),
-            cancel_flag: Some(cancel_flag),
+            cancel_flag: Some(cancel_flag.clone()),
             case: Case::Smart,
             ..Default::default()
         },
@@ -930,12 +930,12 @@ impl PickerDelegate for SearchEverywhereDelegate {
                     Vec::new()
                 } else {
                     fuzzy_nucleo::match_path_sets(
-                        &candidate_sets,
+                        candidate_sets,
                         &query,
                         &None,
                         PathMatchOptions {
                             max_results: max_results(limit),
-                            cancel_flag: Some(&cancel_flag),
+                            cancel_flag: Some(cancel_flag.clone()),
                             case: Case::Ignore,
                         },
                         executor.clone(),
@@ -947,11 +947,11 @@ impl PickerDelegate for SearchEverywhereDelegate {
                 };
 
                 let actions: Vec<SearchMatch> = fuzzy_nucleo::match_strings_async(
-                    &action_candidates,
+                    Arc::new(action_candidates),
                     &query,
                     StringMatchOptions {
                         max_results: max_results(limit),
-                        cancel_flag: Some(&cancel_flag),
+                        cancel_flag: Some(cancel_flag.clone()),
                         case: Case::Ignore,
                         ..Default::default()
                     },

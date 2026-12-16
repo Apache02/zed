@@ -224,7 +224,11 @@ struct RenderedSvg {
 /// The size the SVG gives itself. Not taken from the rendered bitmap, whose size is rounded to
 /// whole pixels, so that the image doesn't shift when it's rendered again at another zoom.
 fn svg_size(bytes: &[u8]) -> Result<Size<Pixels>, usvg::Error> {
-    let tree = usvg::Tree::from_data(bytes, &usvg::Options::default())?;
+    let tree = usvg::Tree::from_data(
+        bytes,
+        &usvg::Options::default(),
+        &usvg::Resolvers::default(),
+    )?;
     Ok(size(px(tree.size().width()), px(tree.size().height())))
 }
 
