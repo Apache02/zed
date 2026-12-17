@@ -23,6 +23,19 @@ update this file in the same branch. The exact commits are in `git log upstream-
   - Added here: this action and "View File History" are unavailable in ignored and
     untracked files, which have no history.
 
+## Show diff
+
+- New action `workspace::ShowDiff` picks what to compare from the selection in the focused panel.
+  The JetBrains keymap for Linux and Windows binds `ctrl-d` to it in both panels.
+  - Project panel: a changed file is compared with the last commit, two selected files with each
+    other, and of three or more each changed one with the last commit. Without changes a short
+    message is shown. Also "Show Diff" in the context menu of a changed file.
+  - Git panel: the same as "Open File Diff" in its context menu.
+- `project_panel::CompareMarkedFiles` works only with exactly two marked files. Upstream compares
+  the last two when more are marked.
+  - Written here. Upstream has only a Discussion,
+    [zed-industries/zed#67757](https://github.com/zed-industries/zed/discussions/67757).
+
 ## Hover popovers
 
 - Resting the mouse on a type name inside a hover popover opens a nested popover with

@@ -293,6 +293,11 @@ pub mod workspace {
             /// Opens the selected file with the system's default application.
             #[action(deprecated_aliases = ["project_panel::OpenWithSystem"])]
             OpenWithSystem,
+            /// Shows the diff that fits the selection in the project panel or the git panel.
+            ///
+            /// In the project panel, two selected files are compared with each other, and any
+            /// other number of files with their last committed versions.
+            ShowDiff,
         ]
     );
 }

@@ -82,7 +82,7 @@ use workspace::{
 use worktree::CreatedEntry;
 use zed_actions::{
     project_panel::{Toggle, ToggleFocus},
-    workspace::OpenWithSystem,
+    workspace::{OpenWithSystem, ShowDiff},
 };
 
 use crate::{
@@ -1185,7 +1185,7 @@ impl ProjectPanel {
                     || (settings.hide_root && visible_worktrees_count == 1));
             let should_show_compare = !is_dir && self.file_abs_paths_to_diff(cx).is_some();
 
-            let (has_git_repo, has_history) = {
+            let (has_git_repo, has_history, has_uncommitted_changes) = {
                 let project_path = project::ProjectPath {
                     worktree_id,
                     path: entry.path.clone(),
@@ -1194,12 +1194,13 @@ impl ProjectPanel {
                 let has_git_repo = git_store
                     .repository_and_path_for_project_path(&project_path, cx)
                     .is_some();
-                let has_history = has_git_repo
-                    && !git_store
-                        .project_path_git_status(&project_path, cx)
-                        .is_some_and(|status| status.is_created());
-                (has_git_repo, has_history)
+                let status = git_store.project_path_git_status(&project_path, cx);
+                let has_history = has_git_repo && !status.is_some_and(|status| status.is_created());
+                (has_git_repo, has_history, status.is_some())
             };
+            // With two files marked the action compares them with each other,
+            // which is what "Compare Marked Files" is in the menu for.
+            let should_show_diff = !is_dir && has_uncommitted_changes && !should_show_compare;
 
             let has_pasteable_content = self.has_pasteable_content(cx);
             let context_menu = ContextMenu::build(window, cx, |menu, window, cx| {
@@ -1275,6 +1276,9 @@ impl ProjectPanel {
                             )
                             .when(has_git_repo, |menu| {
                                 menu.separator()
+                                    .when(should_show_diff, |menu| {
+                                        menu.action("Show Diff", Box::new(ShowDiff))
+                                    })
                                     .when(!is_dir && self.has_git_changes(entry_id), |menu| {
                                         menu.action(
                                             "Restore File",
@@ -4338,6 +4342,9 @@ impl ProjectPanel {
 
         let last_path = selections_abs_path.next()?;
         let previous_to_last = selections_abs_path.next()?;
+        if selections_abs_path.next().is_some() {
+            return None;
+        }
         Some((previous_to_last, last_path))
     }
 
@@ -4363,6 +4370,55 @@ impl ProjectPanel {
                 })
                 .ok();
         }
+    }
+
+    /// Compares two selected files with each other, and any other number of
+    /// files with their last committed versions.
+    fn show_diff(&mut self, _: &ShowDiff, window: &mut Window, cx: &mut Context<Self>) {
+        let project = self.project.read(cx);
+        let files = self
+            .effective_entries()
+            .into_iter()
+            .filter_map(|selected| {
+                let worktree = project.worktree_for_id(selected.worktree_id, cx)?;
+                let entry = worktree.read(cx).entry_for_id(selected.entry_id)?;
+                entry.is_file().then(|| ProjectPath {
+                    worktree_id: selected.worktree_id,
+                    path: entry.path.clone(),
+                })
+            })
+            .collect::<Vec<_>>();
+
+        if files.len() == 2 {
+            self.compare_marked_files(&CompareMarkedFiles, window, cx);
+            return;
+        }
+        let Some(first_file) = files.first() else {
+            return;
+        };
+        let message = match first_file.path.file_name() {
+            Some(file_name) if files.len() == 1 => format!("No uncommitted changes in {file_name}"),
+            _ => "No uncommitted changes in the selected files".to_string(),
+        };
+
+        self.workspace
+            .update(cx, |workspace, cx| {
+                let mut opened_any = false;
+                for file in &files {
+                    opened_any |= git_ui_core::open_file_diff(workspace, file, window, cx);
+                }
+                if !opened_any {
+                    let toast = StatusToast::new(message, cx, |this, _| {
+                        this.icon(
+                            Icon::new(IconName::Info)
+                                .size(IconSize::Small)
+                                .color(Color::Muted),
+                        )
+                    });
+                    workspace.toggle_status_toast(toast, cx);
+                }
+            })
+            .log_err();
     }
 
     fn open_system(&mut self, _: &OpenWithSystem, _: &mut Window, cx: &mut Context<Self>) {
@@ -7966,6 +8022,7 @@ impl Render for ProjectPanel {
                 .on_action(cx.listener(Self::fold_directory))
                 .on_action(cx.listener(Self::remove_from_project))
                 .on_action(cx.listener(Self::compare_marked_files))
+                .on_action(cx.listener(Self::show_diff))
                 .on_action(cx.listener(Self::open_context_menu))
                 .when(!project.is_read_only(cx), |el| {
                     el.on_action(cx.listener(Self::new_file))

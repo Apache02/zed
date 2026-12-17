@@ -11202,17 +11202,10 @@ async fn test_compare_files_context_menu(cx: &mut gpui::TestAppContext) {
     select_path_with_mark(&panel, "root/dir2/file3.txt", cx);
 
     let selected_files = panel.update(cx, |panel, cx| panel.file_abs_paths_to_diff(cx));
-    assert!(
-        selected_files.is_some(),
-        "Directory selection should not affect comparable files"
+    assert_eq!(
+        selected_files, None,
+        "Should not have compare option when three files are selected"
     );
-    if let Some((file1, file2)) = selected_files {
-        assert!(
-            file1.to_string_lossy().ends_with("file2.txt")
-                && file2.to_string_lossy().ends_with("file3.txt"),
-            "Selecting a directory should not affect the number of comparable files"
-        );
-    }
 }
 
 #[gpui::test]
@@ -11557,6 +11550,89 @@ pub(crate) fn select_path(panel: &Entity<ProjectPanel>, path: &str, cx: &mut Vis
         panic!("no worktree for path {:?}", path);
     });
     cx.run_until_parked();
+}
+
+#[gpui::test]
+async fn test_show_diff_depends_on_selection(cx: &mut gpui::TestAppContext) {
+    init_test_with_git_ui(cx);
+    let toast_count = std::rc::Rc::new(std::cell::Cell::new(0));
+    cx.update(|cx| {
+        let toast_count = toast_count.clone();
+        cx.observe_new::<StatusToast>(move |_, _, _| toast_count.set(toast_count.get() + 1))
+            .detach();
+    });
+
+    let fs = FakeFs::new(cx.executor());
+    fs.insert_tree(
+        path!("/root"),
+        json!({
+            ".git": {},
+            "dir": {},
+            "changed1.txt": "new 1\n",
+            "changed2.txt": "new 2\n",
+            "same.txt": "same\n",
+            "untracked.txt": "untracked\n",
+        }),
+    )
+    .await;
+    fs.set_head_and_index_for_repo(
+        path!("/root/.git").as_ref(),
+        &[
+            ("changed1.txt", "old 1\n".into()),
+            ("changed2.txt", "old 2\n".into()),
+            ("same.txt", "same\n".into()),
+        ],
+    );
+    let project = Project::test(fs.clone(), [path!("/root").as_ref()], cx).await;
+    let (window, panel) = create_drag_test_panel(&project, cx);
+    let cx = &mut VisualTestContext::from_window(window, cx);
+    let workspace = panel
+        .read_with(cx, |panel, _| panel.workspace.upgrade())
+        .expect("workspace is alive");
+
+    let diff_titles = |marked: &[&str], cx: &mut VisualTestContext| {
+        let pane = workspace.read_with(cx, |workspace, _| workspace.active_pane().clone());
+        pane.update_in(cx, |pane, window, cx| {
+            let item_ids = pane.items().map(|item| item.item_id()).collect::<Vec<_>>();
+            for item_id in item_ids {
+                pane.remove_item(item_id, false, false, window, cx);
+            }
+        });
+        panel.update(cx, |panel, _| panel.marked_entries.clear());
+        for path in marked {
+            select_path_with_mark(&panel, path, cx);
+        }
+        panel.update_in(cx, |panel, window, cx| {
+            panel.focus_handle(cx).focus(window, cx)
+        });
+        cx.dispatch_action(ShowDiff);
+        cx.run_until_parked();
+        workspace.read_with(cx, |workspace, cx| {
+            workspace
+                .items(cx)
+                .map(|item| item.tab_content_text(0, cx).to_string())
+                .collect::<Vec<_>>()
+        })
+    };
+
+    assert_eq!(diff_titles(&["root/changed1.txt"], cx), ["changed1.txt"]);
+    assert_eq!(diff_titles(&["root/untracked.txt"], cx), ["untracked.txt"]);
+    assert_eq!(
+        diff_titles(&["root/changed1.txt", "root/same.txt"], cx),
+        ["changed1.txt ↔ same.txt"]
+    );
+    assert_eq!(
+        diff_titles(
+            &["root/changed1.txt", "root/same.txt", "root/changed2.txt"],
+            cx
+        ),
+        ["changed1.txt", "changed2.txt"]
+    );
+    assert!(diff_titles(&["root/dir"], cx).is_empty());
+    assert_eq!(toast_count.get(), 0);
+
+    assert!(diff_titles(&["root/same.txt"], cx).is_empty());
+    assert_eq!(toast_count.get(), 1, "an unchanged file shows a message");
 }
 
 fn set_alternative_navigation(cx: &mut gpui::TestAppContext) {

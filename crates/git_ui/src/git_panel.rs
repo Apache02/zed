@@ -112,7 +112,7 @@ use workspace::{
 use zed_actions::{
     DecreaseBufferFontSize, IncreaseBufferFontSize, ResetBufferFontSize,
     git_panel::ToggleFocus,
-    workspace::{CopyPath, CopyRelativePath},
+    workspace::{CopyPath, CopyRelativePath, ShowDiff},
 };
 
 const GIT_PANEL_KEY: &str = "GitPanel";
@@ -3068,6 +3068,12 @@ impl GitPanel {
                 cx,
             )
             .detach_and_notify_err(self.workspace.clone(), window, cx);
+        }
+    }
+
+    fn show_diff(&mut self, _: &ShowDiff, window: &mut Window, cx: &mut Context<Self>) {
+        if self.active_tab == GitPanelTab::Changes {
+            self.open_solo_diff(&menu::SecondaryConfirm, window, cx);
         }
     }
 
@@ -10265,6 +10271,7 @@ impl Render for GitPanel {
             .on_action(cx.listener(Self::close_panel))
             .on_action(cx.listener(Self::open_diff))
             .on_action(cx.listener(Self::open_solo_diff))
+            .on_action(cx.listener(Self::show_diff))
             .on_action(cx.listener(Self::view_file))
             .on_action(cx.listener(Self::view_file_history))
             .on_action(cx.listener(Self::copy_path))
@@ -13311,6 +13318,64 @@ mod tests {
                 "unstaged.rs (Unstaged)".to_owned(),
             ]
         );
+    }
+
+    #[gpui::test]
+    async fn test_show_diff_uses_selection_of_focused_panel(cx: &mut TestAppContext) {
+        use workspace::Item as _;
+
+        init_test(cx);
+        let (fs, project, workspace, panel, mut cx) = setup_git_panel_with_changes(
+            cx,
+            json!({
+                ".git": {},
+                "open.rs": "new content\n",
+                "selected.rs": "new content\n",
+            }),
+            &[],
+        )
+        .await;
+        fs.set_head_and_index_for_repo(
+            path!("/project/.git").as_ref(),
+            &[
+                ("open.rs", "old content\n".into()),
+                ("selected.rs", "old content\n".into()),
+            ],
+        );
+        settle_git_panel(&project, &panel, &mut cx).await;
+        workspace.update_in(&mut cx, |workspace, window, cx| {
+            workspace.add_panel(panel.clone(), window, cx);
+            workspace.open_panel::<GitPanel>(window, cx);
+        });
+        workspace
+            .update_in(&mut cx, |workspace, window, cx| {
+                workspace.open_abs_path(
+                    path!("/project/open.rs").into(),
+                    Default::default(),
+                    window,
+                    cx,
+                )
+            })
+            .await
+            .expect("open.rs opens");
+
+        panel.update_in(&mut cx, |panel, window, cx| {
+            let selected_index = panel
+                .entry_by_path(&repo_path("selected.rs"))
+                .expect("selected.rs is listed");
+            panel.clear_marks_and_select(selected_index, cx);
+            panel.list_focus_handle.focus(window, cx);
+        });
+        cx.run_until_parked();
+        cx.dispatch_action(ShowDiff);
+        cx.run_until_parked();
+
+        workspace.read_with(&cx, |workspace, cx| {
+            let view = workspace
+                .active_item_as::<SoloDiffView>(cx)
+                .expect("ShowDiff should activate a solo diff");
+            assert_eq!(view.read(cx).tab_content_text(0, cx), "selected.rs");
+        });
     }
 
     #[gpui::test]
