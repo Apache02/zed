@@ -99,6 +99,38 @@ pub fn set_file_history_opener(
     cx.set_global(FileHistoryOpenerGlobal(Rc::new(opener)));
 }
 
+type FileDiffOpener =
+    dyn Fn(&mut Workspace, &ProjectPath, &mut Window, &mut Context<Workspace>) -> bool;
+
+struct FileDiffOpenerGlobal(Rc<FileDiffOpener>);
+
+impl Global for FileDiffOpenerGlobal {}
+
+pub fn set_file_diff_opener(
+    opener: impl Fn(&mut Workspace, &ProjectPath, &mut Window, &mut Context<Workspace>) -> bool
+    + 'static,
+    cx: &mut App,
+) {
+    cx.set_global(FileDiffOpenerGlobal(Rc::new(opener)));
+}
+
+/// Opens the uncommitted changes of `path`, if an opener was installed via
+/// [`set_file_diff_opener`]. Returns whether the file has any.
+pub fn open_file_diff(
+    workspace: &mut Workspace,
+    path: &ProjectPath,
+    window: &mut Window,
+    cx: &mut Context<Workspace>,
+) -> bool {
+    let Some(opener) = cx
+        .try_global::<FileDiffOpenerGlobal>()
+        .map(|opener| opener.0.clone())
+    else {
+        return false;
+    };
+    opener(workspace, path, window, cx)
+}
+
 /// Opens the file history view for `path`, if an opener was installed via
 /// [`set_file_history_opener`].
 pub fn open_file_history(

@@ -88,6 +88,36 @@ pub fn init(cx: &mut App) {
         cx,
     );
 
+    git_ui_core::set_file_diff_opener(
+        |workspace, project_path, window, cx| {
+            let git_store = workspace.project().read(cx).git_store().read(cx);
+            let Some((repository, repo_path)) =
+                git_store.repository_and_path_for_project_path(project_path, cx)
+            else {
+                return false;
+            };
+            let Some(status_entry) = repository.read(cx).status_for_path(&repo_path) else {
+                return false;
+            };
+            let entry = GitStatusEntry {
+                repo_path,
+                status: status_entry.status,
+                staging: status_entry.status.staging(),
+                diff_stat: status_entry.diff_stat,
+            };
+            open_file_diff(
+                entry,
+                repository,
+                DiffBase::Head,
+                workspace.weak_handle(),
+                window,
+                cx,
+            );
+            true
+        },
+        cx,
+    );
+
     git_ui_core::set_file_history_opener(
         |workspace, project_path, window, cx| {
             let Some((repo_id, log_source)) =

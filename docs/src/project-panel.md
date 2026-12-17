@@ -81,6 +81,9 @@ set of marked entries.
 When exactly two files are marked, {#action project_panel::CompareMarkedFiles}
 ({#kb project_panel::CompareMarkedFiles}) opens a diff view comparing them.
 
+{#action workspace::ShowDiff} also compares two marked files with each other.
+With any other number of files, it opens the uncommitted changes of each one.
+
 ![Project Panel: Compare Marked Files](https://images.zed.dev/docs/project-panel/compare-marked-files.png)
 
 ## File Operations

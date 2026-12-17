@@ -179,6 +179,12 @@
     },
   },
   {
+    "context": "(ProjectPanel && not_editing) || (GitPanel && ChangesList && !GitBranchSelector && !GitRepositorySelector)",
+    "bindings": {
+      "ctrl-d": "workspace::ShowDiff",
+    },
+  },
+  {
     "context": "Terminal",
     "bindings": {
       "ctrl-shift-t": "workspace::NewTerminal",
