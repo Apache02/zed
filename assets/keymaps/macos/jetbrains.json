@@ -190,6 +190,12 @@
     },
   },
   {
+    "context": "DiffEditor",
+    "bindings": {
+      "f4": "editor::JumpToSource",
+    },
+  },
+  {
     "context": "Terminal",
     "bindings": {
       "cmd-t": "workspace::NewTerminal",

@@ -736,6 +736,8 @@ actions!(
         OpenExcerpts,
         /// Opens excerpts in a split pane.
         OpenExcerptsSplit,
+        /// Opens the file shown in a diff at the line under the cursor.
+        JumpToSource,
         /// Opens documentation for the symbol at cursor.
         OpenDocs,
         /// Opens a permalink to the current line or selection.

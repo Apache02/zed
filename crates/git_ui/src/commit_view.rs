@@ -3,9 +3,10 @@ use buffer_diff::BufferDiff;
 use collections::HashMap;
 use editor::{
     Addon, Editor, EditorEvent, EditorSettings, HiddenDiffHunkRenderer, MultiBuffer, RowExt,
-    SelectionEffects, SplittableEditor,
+    SelectionEffects, SourceLocation, SplittableEditor,
+    actions::JumpToSource,
     display_map::{Block, DisplayRow, ToDisplayPoint},
-    hover_markdown_style, multibuffer_context_lines,
+    hover_markdown_style, multibuffer_context_lines, open_source_location,
     scroll::ScrollAnchor,
 };
 use futures_lite::future::yield_now;
@@ -42,8 +43,11 @@ use ui::{ContextMenu, DiffStat, Disclosure, Divider, Tooltip, WithScrollbar, pre
 use util::{ResultExt, paths::PathStyle, rel_path::RelPath, truncate_and_trailoff};
 use workspace::item::TabTooltipContent;
 use workspace::{
-    Item, ItemHandle, ItemNavHistory, ToolbarItemEvent, ToolbarItemLocation, ToolbarItemView,
-    Workspace, item::ItemEvent, notifications::NotifyTaskExt, pane::SaveIntent,
+    Item, ItemHandle, ItemNavHistory, Toast, ToolbarItemEvent, ToolbarItemLocation,
+    ToolbarItemView, Workspace,
+    item::ItemEvent,
+    notifications::{NotificationId, NotifyTaskExt},
+    pane::SaveIntent,
     searchable::SearchableItemHandle,
 };
 
@@ -851,6 +855,77 @@ impl CommitView {
         self.open_file_at_head(&file, window, cx);
     }
 
+    /// Opens the project file at the line that the line under the cursor has become since this
+    /// commit, following the changes made after it, unsaved ones included.
+    fn jump_to_source(&mut self, _: &JumpToSource, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(SourceLocation {
+            buffer: commit_buffer,
+            point,
+        }) = self.editor.read(cx).source_location(cx)
+        else {
+            return;
+        };
+        let commit_buffer = commit_buffer.read(cx);
+        let Some(file) = commit_buffer.file() else {
+            return;
+        };
+        let project_path = self
+            .repository
+            .read(cx)
+            .repo_path_to_project_path(&RepoPath::from_rel_path(file.path()), cx)
+            .filter(|project_path| {
+                self.project
+                    .read(cx)
+                    .entry_for_path(project_path, cx)
+                    .is_some()
+            });
+        let Some(project_path) = project_path else {
+            self.workspace
+                .update(cx, |workspace, cx| {
+                    workspace.show_toast(
+                        Toast::new(
+                            NotificationId::unique::<JumpToSource>(),
+                            "File no longer exists in the project",
+                        ),
+                        cx,
+                    );
+                })
+                .log_err();
+            return;
+        };
+        let commit_text = commit_buffer.text();
+        let project = self.project.clone();
+        let workspace = self.workspace.clone();
+        cx.spawn_in(window, async move |_, cx| {
+            let buffer = project
+                .update(cx, |project, cx| project.open_buffer(project_path, cx))
+                .await?;
+            let (buffer_snapshot, language_registry) = buffer.read_with(cx, |buffer, _| {
+                (buffer.snapshot(), buffer.language_registry())
+            });
+            let diff = cx.new(|cx| {
+                BufferDiff::new(
+                    &buffer_snapshot.text,
+                    buffer_snapshot.language().cloned(),
+                    language_registry,
+                    cx,
+                )
+            });
+            diff.update(cx, |diff, cx| {
+                diff.set_base_text(Some(commit_text.into()), buffer_snapshot.text.clone(), cx)
+            })
+            .await;
+            let point = diff.read_with(cx, |diff, cx| {
+                diff.snapshot(cx)
+                    .base_text_point_to_buffer_line(point, &buffer_snapshot.text)
+            });
+            cx.update(|window, cx| {
+                open_source_location(workspace, SourceLocation { buffer, point }, window, cx);
+            })
+        })
+        .detach_and_notify_err(self.workspace.clone(), window, cx);
+    }
+
     fn render_header(&self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let commit = &self.commit;
         let author_name = commit.author_name.clone();
@@ -1535,6 +1610,7 @@ impl Render for CommitView {
         v_flex()
             .key_context(if is_stash { "StashDiff" } else { "CommitDiff" })
             .on_action(cx.listener(Self::open_file_at_head_action))
+            .on_action(cx.listener(Self::jump_to_source))
             .size_full()
             .bg(cx.theme().colors().editor_background)
             .child(self.render_header(window, cx))
@@ -2251,6 +2327,169 @@ mod tests {
                     );
                 });
             });
+        });
+    }
+
+    /// Opens a commit view for a commit that adds lines to `a.txt` and changes `gone.txt`, after
+    /// which `a.txt` got a new first line and its third line changed, and `gone.txt` was deleted.
+    async fn open_jump_to_source_commit_view(
+        cx: &mut TestAppContext,
+    ) -> (
+        Entity<CommitView>,
+        Entity<Workspace>,
+        &mut VisualTestContext,
+    ) {
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree(
+            path!("/project"),
+            json!({ ".git": {}, "a.txt": "zero\none\ntwo\nTHREE\nfour\n" }),
+        )
+        .await;
+        let project = Project::test(fs, [Path::new(path!("/project"))], cx).await;
+        cx.run_until_parked();
+        let repository = project.read_with(cx, |project, cx| {
+            project
+                .active_repository(cx)
+                .expect("project should have a repository")
+        });
+        let (multi_workspace, cx) =
+            cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+        let workspace = multi_workspace.read_with(&*cx, |multi, _| multi.workspace().clone());
+
+        let commit_diff = CommitDiff {
+            files: vec![
+                CommitFile {
+                    path: RepoPath::new("a.txt").expect("valid repository path"),
+                    old_text: Some("one\nfour\n".into()),
+                    new_text: Some("one\ntwo\nthree\nfour\n".into()),
+                    is_binary: false,
+                },
+                CommitFile {
+                    path: RepoPath::new("gone.txt").expect("valid repository path"),
+                    old_text: Some("old\n".into()),
+                    new_text: Some("new\n".into()),
+                    is_binary: false,
+                },
+            ],
+            is_shallow_boundary: false,
+        };
+        let commit_view = workspace.update_in(cx, |workspace, window, cx| {
+            let workspace_entity = cx.entity();
+            let commit_view = cx.new(|cx| {
+                CommitView::new(
+                    CommitDetails {
+                        sha: "0123456789abcdef0123456789abcdef01234567".into(),
+                        message: "Subject".into(),
+                        ..Default::default()
+                    },
+                    commit_diff,
+                    repository,
+                    project.clone(),
+                    workspace_entity,
+                    CommitViewOptions::default(),
+                    window,
+                    cx,
+                )
+            });
+            workspace.add_item_to_active_pane(
+                Box::new(commit_view.clone()),
+                None,
+                true,
+                window,
+                cx,
+            );
+            commit_view
+        });
+        cx.run_until_parked();
+        (commit_view, workspace, cx)
+    }
+
+    /// Puts the cursor at `point` of the file at `path` as of the commit, and jumps to source.
+    fn jump_to_source_from(
+        commit_view: &Entity<CommitView>,
+        path: &str,
+        point: language::Point,
+        cx: &mut VisualTestContext,
+    ) {
+        commit_view.update_in(cx, |commit_view, window, cx| {
+            let buffer = commit_view
+                .multibuffer
+                .read(cx)
+                .all_buffers()
+                .into_iter()
+                .find(|buffer| {
+                    buffer
+                        .read(cx)
+                        .file()
+                        .is_some_and(|file| file.path().as_unix_str() == path)
+                })
+                .expect("commit should change the file");
+            let rhs_editor = commit_view.editor.read(cx).rhs_editor().clone();
+            rhs_editor.update(cx, |editor, cx| {
+                let anchor = editor
+                    .buffer()
+                    .read(cx)
+                    .buffer_point_to_anchor(&buffer, point, cx)
+                    .expect("point should be in an excerpt");
+                editor.change_selections(SelectionEffects::no_scroll(), window, cx, |s| {
+                    s.select_anchor_ranges([anchor..anchor])
+                });
+            });
+            window.focus(&rhs_editor.focus_handle(cx), cx);
+        });
+        cx.dispatch_action(JumpToSource);
+        cx.run_until_parked();
+    }
+
+    fn active_file_cursor(
+        workspace: &Entity<Workspace>,
+        cx: &mut VisualTestContext,
+    ) -> Option<(String, language::Point)> {
+        workspace.update(cx, |workspace, cx| {
+            let editor = workspace.active_item_as::<Editor>(cx)?;
+            editor.update(cx, |editor, cx| {
+                let buffer = editor.buffer().read(cx).as_singleton()?;
+                let path = buffer.read(cx).file()?.path().as_unix_str().to_string();
+                let head = editor
+                    .selections
+                    .newest::<language::Point>(&editor.display_snapshot(cx))
+                    .head();
+                Some((path, head))
+            })
+        })
+    }
+
+    #[gpui::test]
+    async fn test_jump_to_source_follows_later_changes(cx: &mut TestAppContext) {
+        init_test(cx);
+        let (commit_view, workspace, cx) = open_jump_to_source_commit_view(cx).await;
+
+        jump_to_source_from(&commit_view, "a.txt", language::Point::new(1, 2), cx);
+        assert_eq!(
+            active_file_cursor(&workspace, cx),
+            Some(("a.txt".to_string(), language::Point::new(2, 2)))
+        );
+
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.activate_item(&commit_view, true, true, window, cx);
+        });
+        // The line was changed after the commit: its replacement, at the same column.
+        jump_to_source_from(&commit_view, "a.txt", language::Point::new(2, 3), cx);
+        assert_eq!(
+            active_file_cursor(&workspace, cx),
+            Some(("a.txt".to_string(), language::Point::new(3, 3)))
+        );
+    }
+
+    #[gpui::test]
+    async fn test_jump_to_source_of_deleted_file(cx: &mut TestAppContext) {
+        init_test(cx);
+        let (commit_view, workspace, cx) = open_jump_to_source_commit_view(cx).await;
+
+        jump_to_source_from(&commit_view, "gone.txt", language::Point::new(0, 0), cx);
+        assert_eq!(active_file_cursor(&workspace, cx), None);
+        workspace.read_with(cx, |workspace, _| {
+            assert!(workspace.has_notification(&NotificationId::unique::<JumpToSource>()));
         });
     }
 
