@@ -4,7 +4,7 @@ use anyhow::Result;
 use buffer_diff::BufferDiff;
 use editor::{
     DiffStyleControls, Editor, EditorEvent, EditorSettings, HiddenUnstagedDiffHunkRenderer,
-    MultiBuffer, SplittableEditor,
+    LeftSideSource, MultiBuffer, SplittableEditor,
 };
 use futures::{FutureExt, select_biased};
 use gpui::{
@@ -117,7 +117,7 @@ impl FileDiffView {
             multibuffer
         });
         let editor = cx.new(|cx| {
-            let splittable = SplittableEditor::new(
+            let mut splittable = SplittableEditor::new(
                 EditorSettings::get_global(cx).diff_view_style,
                 multibuffer.clone(),
                 project.clone(),
@@ -125,6 +125,7 @@ impl FileDiffView {
                 window,
                 cx,
             );
+            splittable.set_left_side_source(LeftSideSource::Buffer(old_buffer.clone()));
             splittable.set_diff_hunk_renderer(Some(Arc::new(HiddenUnstagedDiffHunkRenderer)), cx);
             splittable
         });
@@ -735,6 +736,121 @@ mod tests {
             buffer.read(cx).language().map(|language| language.name())
         });
         assert_eq!(lhs_language, Some("Rust".into()));
+    }
+
+    #[gpui::test]
+    async fn test_jump_to_source_opens_the_file_of_each_side(cx: &mut TestAppContext) {
+        init_test(cx);
+        cx.update(|cx| {
+            cx.update_global::<SettingsStore, _>(|store, cx| {
+                store.update_user_settings(cx, |settings| {
+                    settings.editor.diff_view_style = Some(DiffViewStyle::Split);
+                });
+            });
+        });
+
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree(
+            path!("/test"),
+            serde_json::json!({
+                "old_file.txt": "line 1\nold line 2\nline 3\n",
+                "new_file.txt": "new line 0\nline 1\nnew line 2\nline 3\n",
+            }),
+        )
+        .await;
+        let project = Project::test(fs.clone(), [path!("/test").as_ref()], cx).await;
+        let (multi_workspace, cx) =
+            cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+        let workspace = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
+
+        let diff_view = workspace
+            .update_in(cx, |workspace, window, cx| {
+                FileDiffView::open(
+                    path!("/test/old_file.txt").into(),
+                    path!("/test/new_file.txt").into(),
+                    None,
+                    workspace.weak_handle(),
+                    window,
+                    cx,
+                )
+            })
+            .await
+            .unwrap();
+        cx.run_until_parked();
+
+        let jump_from = |use_left_side: bool, point: Point, cx: &mut gpui::VisualTestContext| {
+            workspace.update_in(cx, |workspace, window, cx| {
+                workspace.activate_item(&diff_view, true, true, window, cx);
+            });
+            diff_view.update_in(cx, |diff_view, window, cx| {
+                let splittable = diff_view.editor.read(cx);
+                let editor = if use_left_side {
+                    splittable
+                        .lhs_editor()
+                        .expect("diff view should be split")
+                        .clone()
+                } else {
+                    splittable.rhs_editor().clone()
+                };
+                editor.update(cx, |editor, cx| {
+                    let buffer = editor
+                        .buffer()
+                        .read(cx)
+                        .all_buffers()
+                        .into_iter()
+                        .next()
+                        .expect("side should show a buffer");
+                    let anchor = editor
+                        .buffer()
+                        .read(cx)
+                        .buffer_point_to_anchor(&buffer, point, cx)
+                        .expect("point should be in an excerpt");
+                    editor.change_selections(
+                        editor::SelectionEffects::no_scroll(),
+                        window,
+                        cx,
+                        |selections| selections.select_anchor_ranges([anchor..anchor]),
+                    );
+                });
+                window.focus(&editor.focus_handle(cx), cx);
+            });
+            cx.run_until_parked();
+            cx.dispatch_action(editor::actions::JumpToSource);
+            cx.run_until_parked();
+            workspace.update(cx, |workspace, cx| {
+                let editor = workspace
+                    .active_item_as::<Editor>(cx)
+                    .expect("a file should be open");
+                editor.update(cx, |editor, cx| {
+                    let buffer = editor
+                        .buffer()
+                        .read(cx)
+                        .as_singleton()
+                        .expect("file editor should show one buffer");
+                    let path = buffer
+                        .read(cx)
+                        .file()
+                        .expect("buffer should be a file")
+                        .path()
+                        .as_unix_str()
+                        .to_string();
+                    let head = editor
+                        .selections
+                        .newest::<Point>(&editor.display_snapshot(cx))
+                        .head();
+                    (path, head)
+                })
+            })
+        };
+
+        assert_eq!(
+            jump_from(false, Point::new(2, 4), cx),
+            ("new_file.txt".to_string(), Point::new(2, 4))
+        );
+        assert_eq!(
+            jump_from(true, Point::new(1, 4), cx),
+            ("old_file.txt".to_string(), Point::new(1, 4))
+        );
     }
 
     #[gpui::test]

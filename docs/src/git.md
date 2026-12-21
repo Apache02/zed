@@ -108,6 +108,14 @@ See [Configuring Zed](./configuring-zed.md) for more about the Settings Editor.
 
 You can switch between modes at any time. Your preference applies to [Project Diff](#project-diff), [File History](#file-history), and [Stash Diff View](#stash-diff-view). These diff views function as [multibuffers](./multibuffers.md), allowing you to edit multiple excerpts simultaneously.
 
+#### Jumping to the file
+
+{#action editor::JumpToSource} opens the file shown in a diff at the line under the cursor, in a regular tab.
+On the left side of a diff of changes, it opens the file at the corresponding line.
+When comparing two files, each side opens its own file.
+In a commit or stash, it opens the file as it is now, at the line that the line under the cursor has become since: if that line was changed or deleted, the cursor lands next to where it was.
+The JetBrains keymap binds it to `f4` in diff views.
+
 ## File History
 
 File History shows the commit history for an individual file. Each entry displays the commit's author, timestamp, and message. Selecting a commit opens a diff view filtered to show only the changes made to that file in that commit.

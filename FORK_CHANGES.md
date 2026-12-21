@@ -36,6 +36,22 @@ update this file in the same branch. The exact commits are in `git log upstream-
   - Written here. Upstream has only a Discussion,
     [zed-industries/zed#67757](https://github.com/zed-industries/zed/discussions/67757).
 
+## Jump to source
+
+- New action `editor::JumpToSource` opens the file shown in any diff at the line under the cursor,
+  in a regular tab. The JetBrains keymaps bind `f4` to it in diff views (key context `DiffEditor`,
+  new on `SplittableEditor`).
+  - Diffs of changes: the working file; from the left side, at the corresponding line.
+  - Comparing two files: each side opens its own file. Comparing with the clipboard: only the
+    right side opens.
+  - Commit and stash views: the file as it is now, with the line followed through the changes
+    made since the commit, unsaved ones included. A changed or deleted line lands next to where
+    it was. A file that no longer exists shows a message; renames are not followed.
+  - `editor::OpenExcerpts` and "Open File in Project" are unchanged.
+  - Written here. Upstream [zed-industries/zed#66332](https://github.com/zed-industries/zed/pull/66332)
+    (open) opens the project file from a commit at the same line number, without following later
+    changes.
+
 ## Hover popovers
 
 - Resting the mouse on a type name inside a hover popover opens a nested popover with

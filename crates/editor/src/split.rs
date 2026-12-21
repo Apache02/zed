@@ -15,7 +15,7 @@ use gpui::{
 use language::{Buffer, Capability, HighlightedText};
 use multi_buffer::{
     Anchor, AnchorRangeExt as _, BufferOffset, ExcerptRange, ExpandExcerptDirection, MultiBuffer,
-    MultiBufferPoint, MultiBufferSnapshot, PathKey,
+    MultiBufferPoint, MultiBufferSnapshot, PathKey, ToOffset as _,
 };
 use project::Project;
 use rope::Point;
@@ -36,8 +36,10 @@ use workspace::{
 
 use crate::{
     Autoscroll, DefaultDiffHunkRenderer, DiffHunkRenderer, Editor, EditorEvent, EditorSettings,
-    ToggleSoftWrap,
-    actions::{DisableBreakpoint, EditLogBreakpoint, EnableBreakpoint, ToggleBreakpoint},
+    SelectionEffects, ToggleSoftWrap,
+    actions::{
+        DisableBreakpoint, EditLogBreakpoint, EnableBreakpoint, JumpToSource, ToggleBreakpoint,
+    },
     display_map::Companion,
 };
 use zed_actions::OpenSettingsAt;
@@ -532,6 +534,7 @@ pub struct SplittableEditor {
     /// mode, regardless of the current diff view style setting.
     too_narrow_for_split: bool,
     last_width: Option<Pixels>,
+    left_side_source: LeftSideSource,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -540,6 +543,91 @@ struct LhsEditor {
     editor: Entity<Editor>,
     was_last_focused: bool,
     _subscriptions: Vec<Subscription>,
+}
+
+/// What [`JumpToSource`] opens for a position on the left side of a split diff.
+#[derive(Clone, Default)]
+pub enum LeftSideSource {
+    /// The corresponding position on the right side.
+    #[default]
+    Translate,
+    /// The same position in this buffer, whose content the left side shows.
+    Buffer(Entity<Buffer>),
+    /// Nothing, because the left side isn't the content of a file.
+    Nothing,
+}
+
+/// A position in a buffer that a diff shows.
+pub struct SourceLocation {
+    pub buffer: Entity<Buffer>,
+    pub point: Point,
+}
+
+fn newest_cursor_location(editor: &Entity<Editor>, cx: &App) -> Option<SourceLocation> {
+    let editor = editor.read(cx);
+    let multibuffer = editor.buffer().read(cx);
+    let snapshot = multibuffer.snapshot(cx);
+    let head = editor
+        .selections
+        .newest_anchor()
+        .head()
+        .to_offset(&snapshot);
+    let (buffer_snapshot, range, deleted_hunk_anchor) = snapshot
+        .range_to_buffer_ranges_with_deleted_hunks(head..head)
+        .next()?;
+    // A deleted line shown inline belongs to the diff's base text, not to a file: use the
+    // position in the file where it was deleted.
+    if let Some((text_anchor, _)) =
+        deleted_hunk_anchor.and_then(|anchor| snapshot.anchor_to_buffer_anchor(anchor))
+    {
+        let buffer = multibuffer.buffer(text_anchor.buffer_id)?;
+        let point = text_anchor.to_point(&buffer.read(cx).snapshot());
+        return Some(SourceLocation { buffer, point });
+    }
+    let buffer = multibuffer.buffer(buffer_snapshot.remote_id())?;
+    let point = buffer_snapshot.offset_to_point(range.start.0);
+    Some(SourceLocation { buffer, point })
+}
+
+/// Opens the location's buffer in a regular tab of the active pane, with the cursor at the
+/// location.
+pub fn open_source_location(
+    workspace: WeakEntity<Workspace>,
+    location: SourceLocation,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    // Activating the opened editor calls back into the diff view that requested it, which may
+    // still be updating.
+    window.defer(cx, move |window, cx| {
+        workspace
+            .update(cx, |workspace, cx| {
+                let SourceLocation { buffer, point } = location;
+                let editor = workspace.open_project_item::<Editor>(
+                    None, buffer, true, true, false, false, window, cx,
+                );
+                editor.update(cx, |editor, cx| {
+                    let multibuffer_snapshot = editor.buffer().read(cx).snapshot(cx);
+                    let Some(buffer_snapshot) = multibuffer_snapshot.as_singleton() else {
+                        return;
+                    };
+                    let anchor = buffer_snapshot
+                        .anchor_before(buffer_snapshot.clip_point(point, Bias::Left));
+                    let Some(range) =
+                        multibuffer_snapshot.buffer_anchor_range_to_anchor_range(anchor..anchor)
+                    else {
+                        return;
+                    };
+                    editor.change_selections(
+                        SelectionEffects::scroll(Autoscroll::center()),
+                        window,
+                        cx,
+                        |selections| selections.select_anchor_ranges([range]),
+                    );
+                });
+            })
+            .ok();
+    });
 }
 
 impl SplittableEditor {
@@ -693,7 +781,62 @@ impl SplittableEditor {
             searched_side: None,
             too_narrow_for_split: false,
             last_width: None,
+            left_side_source: LeftSideSource::default(),
             _subscriptions: subscriptions,
+        }
+    }
+
+    pub fn set_left_side_source(&mut self, source: LeftSideSource) {
+        self.left_side_source = source;
+    }
+
+    /// The buffer position under the newest cursor of the focused side. A position on the left
+    /// side is resolved as [`LeftSideSource`] says.
+    pub fn source_location(&self, cx: &App) -> Option<SourceLocation> {
+        let lhs = match self.focused_side() {
+            SplitSide::Right => return newest_cursor_location(&self.rhs_editor, cx),
+            SplitSide::Left => self.lhs.as_ref()?,
+        };
+        let SourceLocation {
+            buffer: base_text_buffer,
+            point,
+        } = newest_cursor_location(&lhs.editor, cx)?;
+        match &self.left_side_source {
+            LeftSideSource::Nothing => None,
+            LeftSideSource::Buffer(buffer) => Some(SourceLocation {
+                buffer: buffer.clone(),
+                point,
+            }),
+            LeftSideSource::Translate => {
+                let lhs_snapshot = lhs.multibuffer.read(cx).snapshot(cx);
+                let rhs_buffer_id = lhs_snapshot
+                    .diff_for_buffer_id(base_text_buffer.read(cx).remote_id())?
+                    .buffer_id();
+                let rhs_multibuffer = self.rhs_editor.read(cx).buffer().read(cx);
+                let rhs_buffer = rhs_multibuffer.buffer(rhs_buffer_id)?;
+                let diff_snapshot = rhs_multibuffer
+                    .diff_for(rhs_buffer_id)?
+                    .read(cx)
+                    .snapshot(cx);
+                let point = diff_snapshot
+                    .base_text_point_to_buffer_line(point, &rhs_buffer.read(cx).snapshot());
+                Some(SourceLocation {
+                    buffer: rhs_buffer,
+                    point,
+                })
+            }
+        }
+    }
+
+    fn jump_to_source(&mut self, _: &JumpToSource, window: &mut Window, cx: &mut Context<Self>) {
+        let location = self
+            .source_location(cx)
+            .filter(|location| project::File::from_dyn(location.buffer.read(cx).file()).is_some());
+        match location {
+            Some(location) => open_source_location(self.workspace.clone(), location, window, cx),
+            // Not a project file, such as a file at a commit: the view showing the diff may
+            // know where it is now.
+            None => cx.propagate(),
         }
     }
 
@@ -2290,9 +2433,11 @@ impl Render for SplittableEditor {
 
         div()
             .id("splittable-editor")
+            .key_context("DiffEditor")
             .on_action(cx.listener(Self::toggle_split))
             .on_action(cx.listener(Self::activate_pane_left))
             .on_action(cx.listener(Self::activate_pane_right))
+            .on_action(cx.listener(Self::jump_to_source))
             .on_action(cx.listener(Self::intercept_toggle_breakpoint))
             .on_action(cx.listener(Self::intercept_enable_breakpoint))
             .on_action(cx.listener(Self::intercept_disable_breakpoint))
@@ -2835,6 +2980,137 @@ mod tests {
                 cx,
             );
         });
+    }
+
+    fn select_buffer_point(
+        editor: &Entity<Editor>,
+        buffer: &Entity<Buffer>,
+        point: rope::Point,
+        cx: &mut VisualTestContext,
+    ) {
+        editor.update_in(cx, |editor, window, cx| {
+            let anchor = editor
+                .buffer()
+                .read(cx)
+                .buffer_point_to_anchor(buffer, point, cx)
+                .expect("point should be in an excerpt");
+            editor.change_selections(
+                crate::SelectionEffects::no_scroll(),
+                window,
+                cx,
+                |selections| selections.select_anchor_ranges([anchor..anchor]),
+            );
+        });
+    }
+
+    /// Shows the whole of a buffer whose second line is modified and fourth line added.
+    async fn source_location_test_buffer(
+        editor: &Entity<SplittableEditor>,
+        cx: &mut VisualTestContext,
+    ) -> (Entity<Buffer>, Entity<BufferDiff>) {
+        use rope::Point;
+
+        let (buffer, diff) = buffer_with_diff(
+            "one\ntwo\nthree\nfour\n",
+            "one\nTWO\nthree\nnew\nfour\n",
+            cx,
+        );
+        let buffer_snapshot = buffer.read_with(cx, |buffer, _| buffer.text_snapshot());
+        diff.update(cx, |diff, cx| {
+            diff.recalculate_diff_sync(&buffer_snapshot, cx);
+        });
+        editor.update(cx, |editor, cx| {
+            editor.update_excerpts_for_path(
+                PathKey::sorted(0),
+                buffer.clone(),
+                [Point::zero()..buffer_snapshot.max_point()],
+                0,
+                diff.clone(),
+                cx,
+            );
+        });
+        cx.run_until_parked();
+        (buffer, diff)
+    }
+
+    #[track_caller]
+    fn assert_source_location(
+        editor: &Entity<SplittableEditor>,
+        expected_buffer: &Entity<Buffer>,
+        expected_point: rope::Point,
+        cx: &mut VisualTestContext,
+    ) {
+        let (buffer, point) = editor.read_with(cx, |editor, cx| {
+            let location = editor
+                .source_location(cx)
+                .expect("cursor should have a source location");
+            (location.buffer, location.point)
+        });
+        assert!(&buffer == expected_buffer, "unexpected buffer");
+        assert_eq!(point, expected_point);
+    }
+
+    #[gpui::test]
+    async fn test_source_location_in_split_diff(cx: &mut gpui::TestAppContext) {
+        use rope::Point;
+
+        let (editor, cx) = init_test(cx, SoftWrap::None, DiffViewStyle::Split).await;
+        let (buffer, diff) = source_location_test_buffer(&editor, cx).await;
+        let (rhs_editor, lhs_editor) = editor.read_with(cx, |editor, _| {
+            let lhs_editor = editor.lhs_editor().expect("diff should be split").clone();
+            (editor.rhs_editor().clone(), lhs_editor)
+        });
+
+        select_buffer_point(&rhs_editor, &buffer, Point::new(3, 1), cx);
+        assert_source_location(&editor, &buffer, Point::new(3, 1), cx);
+
+        editor.update(cx, |editor, _| {
+            editor
+                .lhs
+                .as_mut()
+                .expect("diff should be split")
+                .was_last_focused = true;
+        });
+        let base_text_buffer = diff.read_with(cx, |diff, _| diff.base_text_buffer().clone());
+        select_buffer_point(&lhs_editor, &base_text_buffer, Point::new(2, 3), cx);
+        assert_source_location(&editor, &buffer, Point::new(2, 3), cx);
+        select_buffer_point(&lhs_editor, &base_text_buffer, Point::new(3, 2), cx);
+        assert_source_location(&editor, &buffer, Point::new(4, 2), cx);
+        // A modified line lands on its replacement, at the same column.
+        select_buffer_point(&lhs_editor, &base_text_buffer, Point::new(1, 2), cx);
+        assert_source_location(&editor, &buffer, Point::new(1, 2), cx);
+
+        let left_file = cx.new(|cx| Buffer::local("one\ntwo\nthree\nfour\n", cx));
+        editor.update(cx, |editor, _| {
+            editor.set_left_side_source(super::LeftSideSource::Buffer(left_file.clone()));
+        });
+        assert_source_location(&editor, &left_file, Point::new(1, 2), cx);
+
+        editor.update(cx, |editor, _| {
+            editor.set_left_side_source(super::LeftSideSource::Nothing);
+        });
+        let location = editor.read_with(cx, |editor, cx| editor.source_location(cx));
+        assert!(location.is_none());
+    }
+
+    #[gpui::test]
+    async fn test_source_location_of_deleted_line_in_unified_diff(cx: &mut gpui::TestAppContext) {
+        use rope::Point;
+
+        let (editor, cx) = init_test(cx, SoftWrap::None, DiffViewStyle::Unified).await;
+        let (buffer, _diff) = source_location_test_buffer(&editor, cx).await;
+        let rhs_editor = editor.read_with(cx, |editor, _| editor.rhs_editor().clone());
+
+        // The unified diff shows the deleted "two" on its second row, before "TWO".
+        rhs_editor.update_in(cx, |editor, window, cx| {
+            editor.change_selections(
+                crate::SelectionEffects::no_scroll(),
+                window,
+                cx,
+                |selections| selections.select_ranges([Point::new(1, 1)..Point::new(1, 1)]),
+            );
+        });
+        assert_source_location(&editor, &buffer, Point::new(1, 0), cx);
     }
 
     #[gpui::test]

@@ -825,6 +825,17 @@ impl BufferDiffSnapshot {
             edit.new.start
         }
     }
+
+    /// Maps a base text point to the line [`Self::base_text_point_to_buffer_point`] maps it to,
+    /// keeping the point's column where that line is long enough.
+    pub fn base_text_point_to_buffer_line(
+        &self,
+        point: Point,
+        buffer: &text::BufferSnapshot,
+    ) -> Point {
+        let row = self.base_text_point_to_buffer_point(point, buffer).row;
+        Point::new(row, point.column.min(buffer.line_len(row)))
+    }
 }
 
 impl BufferDiffSnapshot {

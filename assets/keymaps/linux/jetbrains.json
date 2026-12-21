@@ -185,6 +185,12 @@
     },
   },
   {
+    "context": "DiffEditor",
+    "bindings": {
+      "f4": "editor::JumpToSource",
+    },
+  },
+  {
     "context": "Terminal",
     "bindings": {
       "ctrl-shift-t": "workspace::NewTerminal",

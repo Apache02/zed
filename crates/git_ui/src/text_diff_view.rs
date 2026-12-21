@@ -3,8 +3,8 @@
 use anyhow::Result;
 use buffer_diff::BufferDiff;
 use editor::{
-    Editor, EditorEvent, EditorSettings, HiddenUnstagedDiffHunkRenderer, MultiBuffer,
-    SplittableEditor, ToPoint, actions::DiffClipboardWithSelectionData,
+    Editor, EditorEvent, EditorSettings, HiddenUnstagedDiffHunkRenderer, LeftSideSource,
+    MultiBuffer, SplittableEditor, ToPoint, actions::DiffClipboardWithSelectionData,
 };
 use futures::{FutureExt, select_biased};
 use gpui::{
@@ -182,7 +182,7 @@ impl TextDiffView {
             multibuffer
         });
         let diff_editor = cx.new(|cx| {
-            let splittable = SplittableEditor::new(
+            let mut splittable = SplittableEditor::new(
                 EditorSettings::get_global(cx).diff_view_style,
                 multibuffer,
                 project,
@@ -190,6 +190,8 @@ impl TextDiffView {
                 window,
                 cx,
             );
+            // The left side shows the clipboard.
+            splittable.set_left_side_source(LeftSideSource::Nothing);
             splittable.set_diff_hunk_renderer(Some(Arc::new(HiddenUnstagedDiffHunkRenderer)), cx);
             splittable
         });
