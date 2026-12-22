@@ -6377,6 +6377,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "file_preview"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "editor",
+ "gpui",
+ "language",
+ "multi_buffer",
+ "project",
+ "ui",
+ "workspace",
+]
+
+[[package]]
 name = "filedescriptor"
 version = "0.8.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -10847,6 +10861,7 @@ dependencies = [
  "buffer_diff",
  "db",
  "editor",
+ "file_preview",
  "fs",
  "gpui",
  "language",
@@ -16787,6 +16802,31 @@ dependencies = [
 ]
 
 [[package]]
+name = "search_everywhere"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "command_palette",
+ "command_palette_hooks",
+ "editor",
+ "futures 0.3.34",
+ "fuzzy_nucleo",
+ "gpui",
+ "language",
+ "menu",
+ "picker",
+ "project",
+ "serde_json",
+ "settings",
+ "theme",
+ "theme_settings",
+ "ui",
+ "util",
+ "workspace",
+ "zed_actions",
+]
+
+[[package]]
 name = "sec1"
 version = "0.8.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -18264,12 +18304,22 @@ dependencies = [
 name = "svg_preview"
 version = "0.1.0"
 dependencies = [
+ "anyhow",
+ "db",
+ "editor",
  "file_icons",
+ "file_preview",
+ "fs",
  "gpui",
+ "image_viewer",
  "language",
  "multi_buffer",
  "project",
+ "serde_json",
+ "settings",
  "ui",
+ "usvg",
+ "util",
  "workspace",
  "zed_actions",
 ]
@@ -23282,6 +23332,7 @@ dependencies = [
  "feature_flags",
  "feedback",
  "file_finder",
+ "file_preview",
  "fs",
  "futures 0.3.34",
  "git",
@@ -23349,6 +23400,7 @@ dependencies = [
  "sandbox",
  "sandbox_linux",
  "search",
+ "search_everywhere",
  "semver",
  "serde",
  "serde_json",
