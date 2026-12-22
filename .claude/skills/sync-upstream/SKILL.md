@@ -78,8 +78,9 @@ Adapt the fork code. A failing test is fixed or reported with its output, never 
 
 ## 5. Commit and report
 
-Commit as `Merge branch 'upstream-sync' into main`, with a body saying what had to be
-adapted. Then report:
+`git add Cargo.lock` after the build, so the merge commit carries the fork's entries and
+the tree stays clean. Commit as `Merge branch 'upstream-sync' into main`, with a body
+saying what had to be adapted. Then report:
 
 - how many upstream commits came in;
 - conflicts and adaptations, by file;
